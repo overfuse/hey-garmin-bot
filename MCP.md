@@ -1,0 +1,285 @@
+# MCP server for Grok Bot
+
+Researched 2026-12-11. Status: **phase 0 prototype built** (`mcp_server.py`,
+`tests/test_mcp_server.py`), verified locally with Claude Code as the client.
+Phase 1 (per-user keys in Mongo, Redis lock, `/mcp` command) is next.
+
+## Build plan
+
+| Phase | What | Status |
+|---|---|---|
+| 0 — prototype | `mcp_server.py`: Streamable HTTP, bearer **dev keys from env** (`MCP_DEV_KEYS`), tools `whoami` / `get_usage` / `preview_workout` / `create_workout` (refused unless `MCP_ALLOW_UPLOAD=1`), in-process single-flight; in-memory + ASGI tests; Claude Code connected | ✅ 2026-12-11 |
+| 1 — real users | hashed per-user keys on the user doc + `/mcp` bot command + `scripts/mcp_issue_key.py`; Redis single-flight lock shared with `bot.py`; `get_history`, `get_prefs`/`set_prefs`; `source: "mcp"` in workout logs | next |
+| 2 — deploy | docker-compose service, public HTTPS route, `MCP_PUBLIC_URL`, Inspector smoke test against prod, Grok Bot custom connector | |
+| 3 — OAuth | authorization server + Telegram Login Widget; swap `DevKeyVerifier` for an OAuth `TokenVerifier` | when needed |
+
+## Running the prototype locally
+
+```bash
+# Preview needs no Docker; whoami/create_workout need Mongo (docker compose up -d mongo redis).
+RATE_LIMIT_DISABLED=1 MCP_DEV_KEYS="$KEY:<telegram_id>" uv run python mcp_server.py
+claude mcp add --transport http --scope local hey-garmin-local http://127.0.0.1:8000/mcp \
+  --header "Authorization: Bearer $KEY"
+claude mcp list            # → hey-garmin-local ... ✔ Connected
+```
+
+Then, in a new Claude Code session: "preview this workout: 10' WU, 6x400 @ 3:50 r90s, CD".
+
+### Prototype findings
+
+- **The SDK is `mcp` 2.x** (pinned `>=2.3,<3`). FastMCP was renamed to
+  `mcp.server.mcpserver.MCPServer`; v1 examples (`mcp.server.fastmcp`) don't
+  import. Tests use `from mcp import Client` (in-memory) and
+  `streamable_http_client(url, http_client=httpx2.AsyncClient(...))`. The
+  SDK ships its own `httpx2`.
+- **Auth goes through the SDK's `TokenVerifier` seam**: `AccessToken.subject`
+  carries the telegram_id and tools read it with `get_access_token()`. Phase 1
+  and phase 3 swap the verifier, not the tools. `AuthSettings.issuer_url` is
+  required even without an authorization server.
+- **Return TypedDicts, not `dict`.** A bare `dict` return gives no
+  `structuredContent`/`outputSchema`; TypedDicts give both.
+- **Tool errors** come back as `is_error` with the SDK's prefix
+  `"Error executing tool <name>: "` before our `<failure_code>: hint`.
+- **ASGI tests:** run the app lifespan inside the test task (an async context
+  manager, not an async fixture), or anyio raises "exit cancel scope in a
+  different task".
+- One unexplained `parse_timeout` on the very first live `preview_workout`
+  (the next three succeeded in ~3s). Both parse error branches now log
+  `[mcp parse]`; watch for it in phase 1.
+
+
+Goal: let Grok Bot (xAI's agent app) and grok.com connectors turn free-text
+workouts into Garmin workouts using this bot's existing pipeline, through a
+remote MCP server.
+
+---
+
+## Why it's a thin layer
+
+`workout_service.process_workout()` already holds the whole use case (quota →
+Jev gate → parse → prefs.apply → decrypt token → upload with one refresh
+retry → log). It never sees a Telegram `Message` and returns a typed
+`Outcome`. An MCP server is a second front-end beside `bot.py` and reuses it
+unchanged.
+
+**Garmin login stays in Telegram.** No Garmin password ever passes through MCP.
+The MCP server acts only for users who already logged in through the bot.
+
+---
+
+## What Grok accepts (docs.grok.com, checked 2026-12-11)
+
+- **Transport:** Streamable HTTP is the default. HTTP+SSE is a fallback.
+  Must be a public HTTPS URL; Grok rejects localhost and private addresses.
+- **Auth (Grok Bot):** OAuth 2.1 + PKCE + refresh, with either a
+  pre-registered client ID/secret or Dynamic Client Registration (DCR); also
+  Client ID Metadata Documents (CIMD), and static bearer tokens or custom
+  headers. Tokens stay on xAI's connector backend.
+  The grok.com connectors page doesn't list auth types, so header support
+  there is **unverified**.
+- **Tool features:** `structuredContent`, `outputSchema`, annotations
+  (`readOnlyHint` etc.), and confirm/form elicitations shown as approval
+  cards in the chat.
+- **Separate setup:** Grok Bot and grok.com connectors are configured
+  separately. On team plans the team's connector policy applies, and an
+  admin may have to provision or allow the server.
+- **xAI API:** remote MCP also works through the xAI SDK and the Responses
+  API (`allowed_tools` restricts the tool list; `require_approval` isn't
+  supported). Useful for scripted end-to-end tests (see Testing).
+
+Sources: [Grok Bot MCP](https://docs.grok.com/grok-bot/mcp),
+[Connectors](https://docs.grok.com/grok/connectors),
+[Tunneling](https://docs.grok.com/grok/connectors/custom-mcp-tunneling),
+[Remote MCP API](https://docs.grok.com/developers/tools/remote-mcp),
+[Teams](https://docs.grok.com/grok-bot/teams-and-enterprises).
+
+---
+
+## Tools
+
+| Tool | Backed by | Annotations | Notes |
+|---|---|---|---|
+| `create_workout(plan_text)` | `workout_service.process_workout` | `readOnlyHint: false` | Maps `Success` to `{workout_id, url: garmin.workout_url(id)}` and `Failure` to an `isError` result with the `FailureCode` value plus a short explanation Grok can act on (e.g. `auth_expired` → "re-login in @HeyGarminBot"; `rate_limited` → window + retry-after). |
+| `get_usage()` | `rate_limiter.get_user_stats` | read-only | Same data as `/stats`. |
+| `get_history(limit=10)` | `workout_log.get_user_workout_history` | read-only | Prompt, workout ID, error, timestamp. |
+| `get_prefs()` | `prefs.resolve(user["prefs"])` | read-only | |
+| `set_prefs(**partial)` | `prefs.is_valid` + `user.set_prefs` | `readOnlyHint: false` | **Merge** over stored prefs, exactly like `PUT /api/prefs`. Never require, rename or repurpose a key (see CLAUDE.md, Mini App compatibility). |
+| *(later, optional)* `upload_workout_json(workout)` | `prefs.apply` → `garmin.upload_parsed_workout` | `readOnlyHint: false` | Grok writes the JSON itself against `workout_schema.json`, so there's no LLM call on our side. Cheaper, but skips the prompt quality the evals protect. Only add it if costs push for it, and still consume quota. |
+
+`process_workout` hooks:
+- `on_accepted` and `notify(Progress.SESSION_REFRESHED)` → MCP progress
+  notifications (or no-ops at first).
+- The `lang` pref is irrelevant for MCP: return machine-readable codes and
+  English text, and let Grok word the reply.
+
+### What carries over unchanged
+
+- **Quota** is keyed by `telegram_id`, so Telegram + MCP share one budget.
+  The refund rules (refund only if nothing was billed and the failure was
+  ours) apply as-is.
+- **Logging:** `log_workout_request` records MCP requests too. Consider a
+  `source: "mcp"` field (additive, optional) to split stats.
+
+### What has to change
+
+- **Single-flight.** `bot.py` keeps one in-flight workout per user in the
+  in-process `_active_notice` dict. An MCP server in another process can't
+  see it, so a user could run one workout in Telegram and one through Grok at
+  the same time, and both may refresh/persist the Garmin token
+  concurrently. Fix: a Redis lock (`SET inflight:{uid} NX EX 120`) in a shared
+  helper, used by both front-ends. A busy user gets an immediate "already
+  processing" error.
+
+---
+
+## Identity & auth
+
+Everything must resolve to a `telegram_id`: the Garmin token is
+AES-GCM-encrypted with AAD bound to it (`token_crypto._aad`).
+
+### Phase 1 — per-user API key (recommended start)
+
+- `/mcp` command (or a Mini App button) generates `hgb_<32 random bytes, urlsafe>`,
+  shows it once, and stores `mcp_key_hash = sha256(key)` and
+  `mcp_key_created_at` on the user doc. Index `mcp_key_hash` (unique, sparse).
+  Re-running rotates the key; `/logout` deletes it.
+- The user adds a custom connector in Grok Bot: the URL plus the header
+  `Authorization: Bearer hgb_…`.
+- The server checks the header in a middleware (constant-time compare,
+  lookup by hash). Unknown key → 401. User without `garmin_auth*` → a tool
+  error telling them to log in through the bot.
+- New fields are additive and optional, so the Mini App compatibility rule
+  holds.
+
+### Phase 2 — OAuth 2.1 (when one-click Connect or grok.com support is needed)
+
+- The MCP server becomes an OAuth **resource server**. The Python SDK's
+  FastMCP verifies tokens through a `TokenVerifier` and serves the
+  RFC 9728 protected-resource metadata. It doesn't issue tokens.
+- Needs an authorization server with DCR: `/register`, `/authorize`,
+  `/token`, and `/.well-known/oauth-authorization-server`. The `/authorize`
+  page signs the user in with the **Telegram Login Widget** (verify its hash
+  the same way as `tg_init_data.py`), then issues a code bound to
+  `telegram_id`.
+- Real work (consent page, code/refresh storage in Redis/Mongo, PKCE). Don't
+  build it until the API key isn't enough.
+
+---
+
+## Hosting
+
+- Official `mcp` Python SDK (FastMCP), `transport="streamable-http"`, SDK
+  **≥ 1.23** (DNS-rebinding fix, CVE-2025-66416). Run it stateless
+  (`stateless_http=True`, `json_response=True`) so restarts and multiple
+  replicas don't break sessions.
+- FastMCP is ASGI and `webapp_server.py` is aiohttp, so it runs as a **separate
+  process**: `mcp_server.py` (uvicorn), a new service in `docker-compose.yml`
+  sharing Mongo/Redis/env. Startup mirrors the bot's: `token_crypto.init()`,
+  `rate_limiter.init()`, `db`. It doesn't import Pyrogram.
+- Public HTTPS: put it behind the existing domain (e.g. `/mcp`). Cloudflare
+  works for Streamable HTTP; quick tunnels don't support SSE.
+
+---
+
+## Testing without the Telegram bot or Grok
+
+Nothing below needs Pyrogram, a Telegram account, or Grok. Go from fastest
+to most realistic, and stop at the first layer that answers the question.
+
+### 0. Seed a user and a key without the bot
+
+`scripts/mcp_issue_key.py <telegram_id>` writes `mcp_key_hash` onto an
+existing user doc and prints the key. It's the same code path the `/mcp`
+command will call. For a fully local setup, either log in once through
+`garmin_cli.py` / `garmin_curl_login.py` and save the token to a test user,
+or skip Garmin entirely with the fakes below.
+
+### 1. In-process pytest (seconds, no network, no cost) — the main layer
+
+`tests/test_mcp_server.py`, same style as `tests/test_webapp_server.py`:
+
+- **Protocol + tools:** the SDK's in-memory client connects straight to the
+  server object, with no port or subprocess. Newer SDKs: `from mcp import Client`
+  then `async with Client(mcp, raise_exceptions=True) as c: await c.call_tool(...)`.
+  Older SDKs: `mcp.shared.memory.create_connected_server_and_client_session`.
+  Check which one the pinned version has
+  ([SDK testing docs](https://py.sdk.modelcontextprotocol.io/testing/)).
+- **Fakes:** monkeypatch `workout_service.process_workout` (or, one level
+  deeper, `parse_plan` + `upload_parsed_workout`) and `user.get_user`. A
+  `fakeredis` limiter (already a dev dependency) exercises real quota
+  behaviour.
+- **Auth middleware:** build the ASGI app (`mcp.streamable_http_app()` plus
+  the bearer middleware) and hit it with `httpx.AsyncClient(transport=ASGITransport(app))`:
+  no header / bad key → 401, good key → `tools/list` works.
+- **Cases worth pinning:** every `FailureCode` maps to an `isError` result
+  with that code; `set_prefs` merges and rejects unknown or non-bool values;
+  an older-client test (a key the server doesn't know about is ignored, an
+  omitted key keeps its value); the user-without-Garmin-login error; the
+  single-flight lock rejects a second concurrent call.
+
+### 2. Local server + MCP Inspector (minutes, manual or scripted)
+
+```bash
+uv run python mcp_server.py            # http://127.0.0.1:8000/mcp
+npx @modelcontextprotocol/inspector    # web UI: Streamable HTTP, URL, Authorization header
+```
+
+CLI mode makes good smoke tests (a failed tool call exits non-zero):
+
+```bash
+npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8000/mcp \
+  --transport http --header "Authorization: Bearer $KEY" --method tools/list
+npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8000/mcp \
+  --transport http --header "Authorization: Bearer $KEY" \
+  --method tools/call --tool-name get_usage
+```
+
+(Check the `--header` flag name against the installed Inspector version;
+see the [Inspector CLI docs](https://modelcontextprotocol.io/docs/tools/inspector/cli).)
+Running with a `MCP_DRY_RUN=1` env flag, which parses but skips the Garmin
+upload and returns the workout JSON, lets you try `create_workout` without
+filling a real Garmin calendar. The parse still bills the LLM.
+
+### 3. A real LLM client locally: Claude Code (no public URL needed)
+
+```bash
+claude mcp add --transport http hey-garmin http://127.0.0.1:8000/mcp \
+  --header "Authorization: Bearer $KEY"
+```
+
+Then ask in plain language ("upload 10' WU, 6x400 @ 3:50 r90s, CD"). This tests
+what Inspector can't: whether the tool names, descriptions and error texts
+lead a model to the right calls and retries.
+
+### 4. Grok without the Grok Bot UI: xAI API remote MCP
+
+Expose the local server (`cloudflared tunnel --url http://127.0.0.1:8000`) and
+call the xAI Responses API with an `mcp` tool pointing at the tunnel URL and
+the bearer header. This is the closest thing to Grok Bot that can be
+scripted, and the cheapest check that Grok's MCP client and our server agree
+(transport, auth header, schemas). Last step: add the same URL as a custom
+connector in Grok Bot.
+
+---
+
+## Work items
+
+1. Shared Redis single-flight lock; switch `bot.py` to it.
+2. `mcp_server.py`: FastMCP app, bearer middleware, the five tools, FailureCode
+   → tool-error mapping, `MCP_DRY_RUN`.
+3. `mcp_key_hash` storage + index in `user.py`; `scripts/mcp_issue_key.py`;
+   delete on `/logout`.
+4. `tests/test_mcp_server.py` (layer 1 above).
+5. `/mcp` bot command (+ locale strings in `locales/*.ftl`), optional Mini App
+   button.
+6. docker-compose service, public route, deploy; Inspector smoke test against
+   prod; add the connector in Grok Bot.
+7. *(Later)* OAuth 2.1 + Telegram Login Widget; optional `source` field in
+   workout logs.
+
+## Open questions
+
+- Does grok.com (not Grok Bot) accept static headers, or only OAuth? This
+  decides whether phase 2 is needed for grok.com users.
+- Should MCP calls share the Telegram quota or get their own window? The
+  default here is to share.
