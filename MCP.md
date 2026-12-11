@@ -10,7 +10,7 @@ Phase 1 (per-user keys in Mongo, Redis lock, `/mcp` command) is next.
 |---|---|---|
 | 0 — prototype | `mcp_server.py`: Streamable HTTP, bearer **dev keys from env** (`MCP_DEV_KEYS`), tools `whoami` / `get_usage` / `preview_workout` / `create_workout` (refused unless `MCP_ALLOW_UPLOAD=1`), in-process single-flight; in-memory + ASGI tests; Claude Code connected | ✅ 2026-12-11 |
 | 1 — real users | hashed per-user keys on the user doc + `/mcp` bot command + `scripts/mcp_issue_key.py`; Redis single-flight lock shared with `bot.py`; `get_history`, `get_prefs`/`set_prefs`; `source: "mcp"` in workout logs | next |
-| 2 — deploy | docker-compose service, public HTTPS route, `MCP_PUBLIC_URL`, Inspector smoke test against prod, Grok Bot custom connector | |
+| 2 — deploy | Railway service (code ready: `PORT`, `/healthz`, Host allow-list), public HTTPS route, `MCP_PUBLIC_URL`, Inspector smoke test against prod, Grok Bot custom connector | |
 | 3 — OAuth | authorization server + Telegram Login Widget; swap `DevKeyVerifier` for an OAuth `TokenVerifier` | when needed |
 
 ## Running the prototype locally
@@ -168,16 +168,94 @@ AES-GCM-encrypted with AAD bound to it (`token_crypto._aad`).
 
 ## Hosting
 
-- Official `mcp` Python SDK (FastMCP), `transport="streamable-http"`, SDK
-  **≥ 1.23** (DNS-rebinding fix, CVE-2025-66416). Run it stateless
-  (`stateless_http=True`, `json_response=True`) so restarts and multiple
+- Official `mcp` Python SDK **2.x** (`MCPServer`), Streamable HTTP, run
+  stateless (`stateless_http=True`, `json_response=True`) so restarts and
   replicas don't break sessions.
-- FastMCP is ASGI and `webapp_server.py` is aiohttp, so it runs as a **separate
-  process**: `mcp_server.py` (uvicorn), a new service in `docker-compose.yml`
-  sharing Mongo/Redis/env. Startup mirrors the bot's: `token_crypto.init()`,
-  `rate_limiter.init()`, `db`. It doesn't import Pyrogram.
-- Public HTTPS: put it behind the existing domain (e.g. `/mcp`). Cloudflare
-  works for Streamable HTTP; quick tunnels don't support SSE.
+- `MCPServer` is ASGI and `webapp_server.py` is aiohttp, so MCP runs as a
+  **separate process**: `python mcp_server.py` (uvicorn), sharing Mongo, Redis
+  and env with the bot. Startup mirrors the bot's (`rate_limiter.init()`,
+  `token_crypto.init()`). It doesn't import Pyrogram.
+
+### Deploying on Railway (researched 2026-12-11)
+
+The bot already runs on Railway from this repo's `Dockerfile` (`CMD python bot.py`).
+Add the MCP server as a **second service in the same project**, built from the
+same repo and image, with a different start command.
+
+**Service setup (dashboard)**
+1. Project → *New* → *GitHub repo* → this repo. Name it `mcp`.
+2. *Settings → Source → Branch*: `mcp` while it's a prototype, so the bot
+   service keeps deploying `main` untouched. Switch to `main` after merging.
+3. *Settings → Deploy → Custom Start Command*: `python mcp_server.py`. The
+   Dockerfile is reused as-is; `mcp` is already in `uv.lock`.
+4. *Healthcheck path*: `/healthz` (needs the code change below).
+5. *Networking → Generate Domain* → `https://<name>.up.railway.app`, with
+   Railway-managed TLS. That URL plus `/mcp` is what Grok and Claude connect
+   to. A custom domain (CNAME) can replace it later.
+6. Replicas: 1 is enough. Stateless mode allows more, but the phase-0
+   single-flight is in-process (phase 1 moves it to Redis).
+
+**Don't add a `railway.json`/`railway.toml` at the repo root.** Railway reads it
+by default, so it would also apply to the **bot** service. Config as Code is
+also deprecated (still works for existing services until 2027-01-01). Keep
+the per-service settings in the dashboard, which is how the bot is set up
+today.
+
+**Variables (mcp service)**
+
+| Variable | Value |
+|---|---|
+| `MONGODB_URI`, `REDIS_URL` | the **same** values as the bot: `${{bot.MONGODB_URI}}` / `${{bot.REDIS_URL}}` reference variables (`bot` = the bot service's name), or move them to shared variables (`${{shared.X}}`). Must be the same Redis, so quota is shared. |
+| `TOKEN_ENC_KEY` | `${{bot.TOKEN_ENC_KEY}}`. **Must be identical**, or stored Garmin tokens won't decrypt (`token_unreadable`). |
+| `ANTHROPIC_API_KEY`, `WORKOUT_AI_PROVIDER`, `WORKOUT_AI_MODEL`, `OPENROUTER_API_KEY`, `GARMIN_OAUTH_PROXY`, `GARMIN_OAUTH_PROXY_SECRET`, `LLM_*`, `RATE_LIMIT_*` | reference the bot's values, so parsing and limits behave identically. |
+| `MCP_HOST` | `0.0.0.0`. The code defaults to `127.0.0.1`, which isn't reachable from Railway's edge. |
+| `PORT` | Railway injects it; the code must read it (see below). |
+| `MCP_PUBLIC_URL` | `https://${{RAILWAY_PUBLIC_DOMAIN}}` |
+| `MCP_DEV_KEYS` | phase 0 only: `<random key>:<your telegram_id>`. You're a real Garmin-linked user in prod Mongo, so `whoami`/`create_workout` work end to end for you alone. Generate with `python -c "import secrets;print('hgb_'+secrets.token_urlsafe(32))"`. |
+| `MCP_ALLOW_UPLOAD` | unset at first (preview only); `1` once previews look right. |
+
+Telegram variables (`TELEGRAM_*`, `WEBAPP_URL`) aren't needed.
+
+**Code changes for Railway** — ✅ done 2026-12-12 in `mcp_server.py`, tested in `tests/test_mcp_server.py`
+- Port: `MCP_PORT` → `PORT` → 8000. Railway routes the generated domain to
+  the port the service listens on, and `PORT` is the variable it provides.
+- Health: unauthenticated `GET /healthz` → `ok`. Custom routes skip both the
+  bearer check and the Host allow-list, so Railway's checker (Host
+  `healthcheck.railway.app`) gets through. It touches no Mongo or Redis.
+- Host validation: the SDK turns on DNS-rebinding protection only when bound
+  to localhost. `transport_security()` builds the Host/Origin allow-list
+  from `MCP_PUBLIC_URL` for any other bind address, so `/mcp` on another Host
+  gets **421**. Without `MCP_PUBLIC_URL` off localhost the server **refuses to
+  start**, the same fail-closed policy as `REDIS_URL`/`TOKEN_ENC_KEY`.
+- Bind `::` instead of `0.0.0.0` only if something must reach it over
+  Railway's private network (legacy environments are IPv6-only). Nothing
+  does today: Grok and Claude come in through the public domain.
+
+**Railway limits that matter**
+- Edge HTTP: a request closes after **5 min with no data** (max 15 min while
+  data flows). Our calls are bounded by `LLM_TIMEOUT_S` (45s) plus the
+  Garmin upload, and `json_response=True` means no long-lived SSE stream, so
+  we're far inside it.
+- Idle HTTP/1.1 keep-alive connections close after 60s. Clients reconnect,
+  and stateless mode has no session to lose.
+- Header limit 32 KB, so no concern for a bearer header.
+
+**Verify after deploy** (no bot, no Grok)
+```bash
+curl -s https://<domain>/healthz                                  # 200
+curl -s -o /dev/null -w "%{http_code}" -X POST https://<domain>/mcp \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'           # 401 without a key
+claude mcp add --transport http hey-garmin-prod https://<domain>/mcp \
+  --header "Authorization: Bearer $KEY"                           # then ask Claude: "whoami"
+```
+Then add the same URL plus header as a custom connector in Grok Bot.
+
+Sources: [Config as code reference](https://docs.railway.com/config-as-code/reference),
+[Public networking](https://docs.railway.com/public-networking),
+[Specs & limits](https://docs.railway.com/networking/public-networking/specs-and-limits),
+[Private networking](https://docs.railway.com/networking/private-networking/how-it-works),
+[Variables](https://docs.railway.com/variables).
 
 ---
 

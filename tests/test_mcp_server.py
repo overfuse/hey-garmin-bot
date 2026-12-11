@@ -157,18 +157,20 @@ async def test_preview_refunds_when_nothing_was_billed(env, monkeypatch):
 
 
 @contextlib.asynccontextmanager
-async def http_app(monkeypatch):
+async def http_app(monkeypatch, security=None):
     """The real Streamable HTTP app with its lifespan running. A context manager,
     not a fixture: anyio cancel scopes must exit in the task that entered them."""
     monkeypatch.setattr(mcp_server.mcp, "_token_verifier", mcp_server.DevKeyVerifier({"good": UID}))
-    app = mcp_server.mcp.streamable_http_app(stateless_http=True, json_response=True)
+    app = mcp_server.mcp.streamable_http_app(
+        stateless_http=True, json_response=True, transport_security=security
+    )
     async with app.router.lifespan_context(app):
         yield app
 
 
-def _http(app, headers=None) -> httpx2.AsyncClient:
+def _http(app, headers=None, base_url="http://127.0.0.1:8000") -> httpx2.AsyncClient:
     return httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1:8000", headers=headers
+        transport=httpx2.ASGITransport(app=app), base_url=base_url, headers=headers
     )
 
 
@@ -195,3 +197,55 @@ async def test_http_good_key_resolves_to_telegram_id(monkeypatch):
             r = await c.call_tool("whoami", {})
     assert not r.is_error, r
     assert r.structured_content["telegram_id"] == UID
+
+
+LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+ACCEPT = {"Accept": "application/json, text/event-stream"}
+
+
+@pytest.mark.asyncio
+async def test_healthz_needs_no_key(monkeypatch):
+    async with http_app(monkeypatch) as app, _http(app) as h:
+        r = await h.get("/healthz")
+    assert (r.status_code, r.text) == (200, "ok")
+
+
+# --- Deploy config: Host allow-list off localhost ------------------------------
+
+
+def test_transport_security_localhost_defers_to_sdk():
+    assert mcp_server.transport_security("127.0.0.1", "") is None
+
+
+def test_transport_security_requires_public_url_off_localhost():
+    with pytest.raises(RuntimeError, match="MCP_PUBLIC_URL"):
+        mcp_server.transport_security("0.0.0.0", "")
+    with pytest.raises(RuntimeError, match="not an http"):
+        mcp_server.transport_security("0.0.0.0", "mcp.example.com")
+
+
+def test_transport_security_pins_public_domain():
+    sec = mcp_server.transport_security("0.0.0.0", "https://mcp.example.com")
+    assert sec.enable_dns_rebinding_protection
+    assert "mcp.example.com" in sec.allowed_hosts
+    assert sec.allowed_origins == ["https://mcp.example.com"]
+
+
+@pytest.mark.asyncio
+async def test_public_domain_accepted_other_hosts_rejected(monkeypatch):
+    sec = mcp_server.transport_security("0.0.0.0", "https://mcp.example.com")
+    good = {"Authorization": "Bearer good"}
+    async with http_app(monkeypatch, sec) as app:
+        async with _http(app, good, base_url="https://mcp.example.com") as h:
+            ok = await h.post("/mcp", json=LIST, headers=ACCEPT)
+            health = await h.get("/healthz")
+        async with _http(app, good, base_url="https://evil.example.net") as h:
+            bad = await h.post("/mcp", json=LIST, headers=ACCEPT)
+        # Railway's deploy healthcheck arrives as healthcheck.railway.app: /healthz
+        # must stay outside the allow-list or every deploy fails its check.
+        async with _http(app, base_url="http://healthcheck.railway.app") as h:
+            railway_check = await h.get("/healthz")
+    assert ok.status_code == 200
+    assert health.status_code == 200
+    assert railway_check.status_code == 200
+    assert bad.status_code == 421  # Misdirected Request: Host not on the allow-list

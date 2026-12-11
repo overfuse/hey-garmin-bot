@@ -22,6 +22,7 @@ import asyncio
 import hmac
 import os
 from typing import Any, TypedDict
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -33,7 +34,10 @@ from mcp.server.auth.provider import AccessToken  # noqa: E402
 from mcp.server.auth.settings import AuthSettings  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
+from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 from mcp_types import ToolAnnotations  # noqa: E402
+from starlette.requests import Request  # noqa: E402
+from starlette.responses import PlainTextResponse  # noqa: E402
 
 import prefs  # noqa: E402
 import rate_limiter  # noqa: E402
@@ -46,13 +50,42 @@ from workout_ai import LLMBusy, LLMQuotaExhausted, WorkoutAIConfigError, parse_p
 from workout_service import Failure, FailureCode  # noqa: E402
 
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
-PORT = int(os.getenv("MCP_PORT", "8000"))
-# Public URL of this server; only used as the OAuth resource id in metadata.
-PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", f"http://{HOST}:{PORT}")
+# PORT is what Railway injects and routes its domain to; MCP_PORT overrides locally.
+PORT = int(os.getenv("MCP_PORT") or os.getenv("PORT") or "8000")
+# Public URL of this server (https://<domain>, no path). Required off-localhost:
+# it is the Host allow-list below and the OAuth resource id in metadata.
+PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", "")
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 ALLOW_UPLOAD = os.getenv("MCP_ALLOW_UPLOAD", "") == "1"
 # Mongo calls are bounded so a missing local Mongo fails a tool call fast
 # instead of hanging on motor's 30s server selection.
 DB_TIMEOUT_S = 5.0
+
+
+def transport_security(host: str, public_url: str) -> TransportSecuritySettings | None:
+    """Host/Origin allow-list (DNS-rebinding protection) for the bind address.
+
+    The SDK enables it by itself only when bound to localhost; on 0.0.0.0 it
+    would be off and any Host header accepted. Off-localhost we pin it to the
+    public domain, and refuse to start without one — the same fail-closed
+    policy as REDIS_URL and TOKEN_ENC_KEY. MCP clients (Grok, Claude) call
+    server-side and send no Origin, which the SDK allows.
+    """
+    if host in _LOCAL_HOSTS:
+        return None  # the SDK's own localhost allow-list
+    if not public_url:
+        raise RuntimeError(
+            f"MCP_PUBLIC_URL is required when MCP_HOST={host!r} (e.g. https://<domain>); "
+            "it is the Host allow-list for DNS-rebinding protection."
+        )
+    parts = urlsplit(public_url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise RuntimeError(f"MCP_PUBLIC_URL {public_url!r} is not an http(s) URL")
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[parts.netloc, f"{parts.hostname}:*"],
+        allowed_origins=[f"{parts.scheme}://{parts.netloc}"],
+    )
 
 
 def _parse_dev_keys(raw: str) -> dict[str, int]:
@@ -132,7 +165,7 @@ mcp = MCPServer(
     token_verifier=DevKeyVerifier(_parse_dev_keys(os.getenv("MCP_DEV_KEYS", ""))),
     auth=AuthSettings(
         # No authorization server yet (phase 2); the field is required.
-        issuer_url=PUBLIC_URL,
+        issuer_url=PUBLIC_URL or f"http://{HOST}:{PORT}",
         resource_server_url=None,
     ),
 )
@@ -165,6 +198,13 @@ class Created(TypedDict):
     workout_id: str
     url: str
     processing_ms: int
+
+
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(_: Request) -> PlainTextResponse:
+    """Liveness for Railway's deploy healthcheck. Unauthenticated (custom routes skip
+    the bearer check) and touches nothing: Mongo/Redis trouble surfaces per tool call."""
+    return PlainTextResponse("ok")
 
 
 # Phase 0: one workout per user at a time, in this process only. Phase 1
@@ -272,12 +312,19 @@ async def create_workout(plan_text: str) -> Created:
 async def main() -> None:
     # Same startup policy as bot.py: no Redis and no explicit
     # RATE_LIMIT_DISABLED=1 is a crash, not an unmetered server.
+    security = transport_security(HOST, PUBLIC_URL)  # config errors before any I/O
     await rate_limiter.init()
     token_crypto.init()
     if not os.getenv("MCP_DEV_KEYS"):
         print("⚠️  MCP_DEV_KEYS is empty — every request will get 401", flush=True)
     print(f"✓ MCP on http://{HOST}:{PORT}/mcp (uploads {'ON' if ALLOW_UPLOAD else 'OFF'})", flush=True)
-    await mcp.run_streamable_http_async(host=HOST, port=PORT, stateless_http=True, json_response=True)
+    await mcp.run_streamable_http_async(
+        host=HOST,
+        port=PORT,
+        stateless_http=True,
+        json_response=True,
+        transport_security=security,
+    )
 
 
 if __name__ == "__main__":
