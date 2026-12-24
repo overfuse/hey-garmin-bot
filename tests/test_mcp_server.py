@@ -156,11 +156,15 @@ async def test_preview_refunds_when_nothing_was_billed(env, monkeypatch):
 # --- HTTP auth: the real Streamable HTTP app, in-process ---------------------
 
 
+async def _no_db_keys(key):
+    return None
+
+
 @contextlib.asynccontextmanager
 async def http_app(monkeypatch, security=None):
     """The real Streamable HTTP app with its lifespan running. A context manager,
     not a fixture: anyio cancel scopes must exit in the task that entered them."""
-    monkeypatch.setattr(mcp_server.mcp, "_token_verifier", mcp_server.DevKeyVerifier({"good": UID}))
+    monkeypatch.setattr(mcp_server.mcp, "_token_verifier", mcp_server.KeyVerifier({"good": UID}, lookup=_no_db_keys))
     app = mcp_server.mcp.streamable_http_app(
         stateless_http=True, json_response=True, transport_security=security
     )
@@ -249,3 +253,26 @@ async def test_public_domain_accepted_other_hosts_rejected(monkeypatch):
     assert health.status_code == 200
     assert railway_check.status_code == 200
     assert bad.status_code == 421  # Misdirected Request: Host not on the allow-list
+
+
+# --- KeyVerifier: dev keys, then Mongo-issued keys -----------------------------
+
+
+@pytest.mark.asyncio
+async def test_verifier_resolves_issued_key_to_telegram_id():
+    async def lookup(key):
+        return 777 if key == "hgb_issued" else None
+
+    v = mcp_server.KeyVerifier({"dev": UID}, lookup=lookup)
+    assert (await v.verify_token("dev")).subject == str(UID)
+    assert (await v.verify_token("hgb_issued")).subject == "777"
+    assert await v.verify_token("hgb_unknown") is None
+
+
+@pytest.mark.asyncio
+async def test_verifier_rejects_when_key_store_is_down():
+    async def broken(key):
+        raise ConnectionError("mongo down")
+
+    v = mcp_server.KeyVerifier({}, lookup=broken)
+    assert await v.verify_token("hgb_anything") is None

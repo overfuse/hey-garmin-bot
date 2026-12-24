@@ -21,6 +21,7 @@ from pyrogram.types import (
     WebAppInfo,
 )
 
+import mcp_keys
 import prefs
 import session
 import token_crypto
@@ -60,6 +61,10 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 # deploy's TLS). Unset means the /settings button can't be offered — Telegram
 # refuses non-HTTPS web_app URLs — so the command degrades to an explanation.
 WEBAPP_URL = os.getenv("WEBAPP_URL", "")
+
+# Public URL of the MCP server (the mcp service's MCP_PUBLIC_URL, no path).
+# Optional: /mcp shows the connector URL only when it's set.
+MCP_PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", "").rstrip("/")
 
 # States
 AWAIT_USERNAME = "await_username"
@@ -143,6 +148,9 @@ async def logout_handler(client: Client, message: Message):
     lang = _lang(user_data)
     if user_data and user_data.get("state") == AUTHORIZED:
         await delete_user(user_id)
+        # The MCP key acts for this account too; logging out must turn it off.
+        if await mcp_keys.revoke(user_id):
+            await log_auth_event(user_id, "mcp_key_revoke", detail="logout")
         await log_auth_event(user_id, "logout")
         # Honest copy: there is no revocation endpoint reachable from this flow
         # (scraped SSO session, not a registered OAuth app), so deleting our copy
@@ -186,6 +194,33 @@ async def language_chosen(client: Client, query: CallbackQuery):
     await set_prefs(user_id, {**prefs.resolve((user_data or {}).get("prefs")), "lang": lang})
     await query.answer()
     await query.message.edit_text(t(lang, "language-saved"))
+
+
+# /mcp: issue (or replace) the key an MCP client — Grok Bot, Claude — uses to
+# act for this account. "/mcp revoke" deletes it. Only for users logged in to
+# Garmin: the key is worthless without a linked account.
+@app.on_message(filters.command("mcp") & filters.private)
+async def mcp_handler(client: Client, message: Message):
+    user_id = message.from_user.id
+    user_data = await get_user(user_id)
+    lang = _lang(user_data)
+    args = message.command[1:]
+
+    if args[:1] == ["revoke"]:
+        if await mcp_keys.revoke(user_id):
+            await log_auth_event(user_id, "mcp_key_revoke", detail="command")
+            return await message.reply(t(lang, "mcp-revoked"))
+        return await message.reply(t(lang, "mcp-no-key"))
+
+    if not (user_data and user_data.get("state") == AUTHORIZED and has_garmin_auth(user_data)):
+        return await message.reply(t(lang, "not-logged-in"))
+
+    key = await mcp_keys.issue(user_id)
+    await log_auth_event(user_id, "mcp_key_issue")
+    text = t(lang, "mcp-key", key=key)
+    if MCP_PUBLIC_URL:
+        text += "\n\n" + t(lang, "mcp-url", url=f"{MCP_PUBLIC_URL}/mcp")
+    await message.reply(text)
 
 
 # /stats command: show current rate limit usage
@@ -353,7 +388,8 @@ async def startup():
     await create_user_indexes()
     await create_workout_indexes()
     await create_audit_indexes()
-    print("✓ Mongo indexes created (users, workout_logs, auth_events)")
+    await mcp_keys.create_indexes()
+    print("✓ Mongo indexes created (users, workout_logs, auth_events, mcp_keys)")
 
 
 async def shutdown():

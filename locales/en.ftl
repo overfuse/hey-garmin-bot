@@ -53,6 +53,21 @@ stats =
     📅 **Daily:** { $daily_used }/{ $daily_limit }
     📆 **Monthly:** { $monthly_used }/{ $monthly_limit }
 
+## /mcp — key for MCP connectors (Grok Bot, Claude)
+
+# $key is shown verbatim; keep it inside the `code` spans (tap to copy).
+mcp-key =
+    🔑 Your MCP key — shown only once, keep it secret:
+    `{ $key }`
+
+    In Grok Bot, Claude or another MCP client, add a custom connector with the header:
+    `Authorization: Bearer { $key }`
+
+    /mcp again replaces the key; /mcp revoke turns it off. /logout revokes it too.
+mcp-url = Connector URL: `{ $url }`
+mcp-revoked = Your MCP key is revoked. Connectors using it stop working right away.
+mcp-no-key = You have no MCP key. Send /mcp to create one.
+
 ## Workout upload
 
 processing = Uploading your workout to Garmin Connect...

@@ -9,7 +9,7 @@ Phase 1 (per-user keys in Mongo, Redis lock, `/mcp` command) is next.
 | Phase | What | Status |
 |---|---|---|
 | 0 — prototype | `mcp_server.py`: Streamable HTTP, bearer **dev keys from env** (`MCP_DEV_KEYS`), tools `whoami` / `get_usage` / `preview_workout` / `create_workout` (refused unless `MCP_ALLOW_UPLOAD=1`), in-process single-flight; in-memory + ASGI tests; Claude Code connected | ✅ 2026-12-11 |
-| 1 — real users | hashed per-user keys on the user doc + `/mcp` bot command + `scripts/mcp_issue_key.py`; Redis single-flight lock shared with `bot.py`; `get_history`, `get_prefs`/`set_prefs`; `source: "mcp"` in workout logs | next |
+| 1 — real users | ✅ per-user keys: `/mcp` (issue/replace), `/mcp revoke`, revoked on `/logout`; SHA-256 in their own `mcp_keys` collection (`mcp_keys.py`); `KeyVerifier` checks dev keys then Mongo; `scripts/mcp_issue_key.py`. **Still to do:** Redis single-flight lock shared with `bot.py`; `get_history`, `get_prefs`/`set_prefs`; `source: "mcp"` in workout logs | keys ✅ 2026-12-24 |
 | 2 — deploy | Railway service (code ready: `PORT`, `/healthz`, Host allow-list), public HTTPS route, `MCP_PUBLIC_URL`, Inspector smoke test against prod, Grok Bot custom connector | |
 | 3 — OAuth | authorization server + Telegram Login Widget; swap `DevKeyVerifier` for an OAuth `TokenVerifier` | when needed |
 
@@ -211,10 +211,14 @@ today.
 | `MCP_HOST` | `0.0.0.0`. The code defaults to `127.0.0.1`, which isn't reachable from Railway's edge. |
 | `PORT` | Railway injects it; the code must read it (see below). |
 | `MCP_PUBLIC_URL` | `https://${{RAILWAY_PUBLIC_DOMAIN}}` |
-| `MCP_DEV_KEYS` | phase 0 only: `<random key>:<your telegram_id>`. You're a real Garmin-linked user in prod Mongo, so `whoami`/`create_workout` work end to end for you alone. Generate with `python -c "import secrets;print('hgb_'+secrets.token_urlsafe(32))"`. |
+| `MCP_DEV_KEYS` | leave unset in prod: users get keys from `/mcp`. Only for local runs without Mongo. |
 | `MCP_ALLOW_UPLOAD` | unset at first (preview only); `1` once previews look right. |
 
 Telegram variables (`TELEGRAM_*`, `WEBAPP_URL`) aren't needed.
+
+**Bot service:** optionally set `MCP_PUBLIC_URL=https://${{mcp.RAILWAY_PUBLIC_DOMAIN}}`
+(`mcp` = the MCP service's name) so `/mcp` also shows the connector URL. Both
+services create the `mcp_keys` indexes at startup.
 
 **Code changes for Railway** — ✅ done 2026-12-12 in `mcp_server.py`, tested in `tests/test_mcp_server.py`
 - Port: `MCP_PORT` → `PORT` → 8000. Railway routes the generated domain to
@@ -266,9 +270,9 @@ to most realistic, and stop at the first layer that answers the question.
 
 ### 0. Seed a user and a key without the bot
 
-`scripts/mcp_issue_key.py <telegram_id>` writes `mcp_key_hash` onto an
-existing user doc and prints the key. It's the same code path the `/mcp`
-command will call. For a fully local setup, either log in once through
+`uv run python scripts/mcp_issue_key.py <telegram_id>` (`--revoke` to delete)
+issues a key through the same `mcp_keys.issue()` the `/mcp` command calls, and
+prints it once. For a fully local setup, either log in once through
 `garmin_cli.py` / `garmin_curl_login.py` and save the token to a test user,
 or skip Garmin entirely with the fakes below.
 
@@ -343,12 +347,12 @@ connector in Grok Bot.
 ## Work items
 
 1. Shared Redis single-flight lock; switch `bot.py` to it.
-2. `mcp_server.py`: FastMCP app, bearer middleware, the five tools, FailureCode
-   → tool-error mapping, `MCP_DRY_RUN`.
-3. `mcp_key_hash` storage + index in `user.py`; `scripts/mcp_issue_key.py`;
+2. ✅ (partly) `mcp_server.py`: MCPServer app, bearer auth, four of the tools, FailureCode
+   → tool-error mapping, uploads gated by `MCP_ALLOW_UPLOAD`.
+3. ✅ Key storage in `mcp_keys.py` (own collection); `scripts/mcp_issue_key.py`;
    delete on `/logout`.
-4. `tests/test_mcp_server.py` (layer 1 above).
-5. `/mcp` bot command (+ locale strings in `locales/*.ftl`), optional Mini App
+4. ✅ `tests/test_mcp_server.py`, `tests/test_mcp_keys.py` (layer 1 above).
+5. ✅ `/mcp` bot command (+ locale strings in `locales/*.ftl`); optional Mini App
    button.
 6. docker-compose service, public route, deploy; Inspector smoke test against
    prod; add the connector in Grok Bot.

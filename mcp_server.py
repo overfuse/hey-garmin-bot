@@ -1,14 +1,15 @@
 """MCP server: the workout pipeline as tools for Grok Bot, Claude and other MCP clients.
 
-PROTOTYPE (MCP.md, phase 0). A second front-end beside bot.py over the same
+PROTOTYPE (MCP.md, phases 0-1). A second front-end beside bot.py over the same
 core: workout_service.process_workout owns quota → parse → upload → refresh,
 this module only maps MCP calls in and typed Outcomes out. Garmin login stays
 in Telegram — no Garmin password ever passes through here.
 
 Auth is a bearer key that resolves to a telegram_id, plugged in through the
 SDK's TokenVerifier seam so phase 2 (OAuth) swaps the verifier, not the tools.
-Phase 0 keys come from env, MCP_DEV_KEYS="key1:telegram_id,key2:telegram_id";
-phase 1 replaces that with hashed per-user keys in Mongo issued by /mcp.
+Users get a key from the bot's /mcp command (mcp_keys.py: hashed, one per
+user, in Mongo). MCP_DEV_KEYS="key1:telegram_id,..." adds static keys checked
+first, for local runs without Mongo.
 
 Uploads are OFF unless MCP_ALLOW_UPLOAD=1: create_workout refuses and
 preview_workout (parse only) is the tool to try. A preview still makes a
@@ -39,6 +40,7 @@ from mcp_types import ToolAnnotations  # noqa: E402
 from starlette.requests import Request  # noqa: E402
 from starlette.responses import PlainTextResponse  # noqa: E402
 
+import mcp_keys  # noqa: E402
 import prefs  # noqa: E402
 import rate_limiter  # noqa: E402
 import token_crypto  # noqa: E402
@@ -98,21 +100,30 @@ def _parse_dev_keys(raw: str) -> dict[str, int]:
     return keys
 
 
-class DevKeyVerifier:
-    """Bearer key → telegram_id from a static map. Phase 0 only."""
+class KeyVerifier:
+    """Bearer key → telegram_id: static dev keys first, then the /mcp keys in Mongo."""
 
-    def __init__(self, keys: dict[str, int]):
-        self._keys = keys
+    def __init__(self, dev_keys: dict[str, int], lookup=mcp_keys.lookup):
+        self._dev_keys = dev_keys
+        self._lookup = lookup
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        # Compare against every key so timing doesn't reveal which one is close.
+        # Compare against every dev key so timing doesn't reveal which one is close.
         match = None
-        for key, tid in self._keys.items():
+        for key, tid in self._dev_keys.items():
             if hmac.compare_digest(key.encode(), token.encode()):
                 match = tid
         if match is None:
+            try:
+                match = await asyncio.wait_for(self._lookup(token), DB_TIMEOUT_S)
+            except Exception as e:
+                # The client sees a 401 either way; the log tells an outage
+                # apart from a bad key.
+                print(f"[mcp auth] key lookup failed: {type(e).__name__}: {e}", flush=True)
+                return None
+        if match is None:
             return None
-        return AccessToken(token=token, client_id="dev-key", scopes=[], subject=str(match))
+        return AccessToken(token=token, client_id="api-key", scopes=[], subject=str(match))
 
 
 def current_user_id() -> int:
@@ -162,7 +173,7 @@ mcp = MCPServer(
         "text as written; don't pre-structure it. Each preview or upload counts against "
         "the user's quota."
     ),
-    token_verifier=DevKeyVerifier(_parse_dev_keys(os.getenv("MCP_DEV_KEYS", ""))),
+    token_verifier=KeyVerifier(_parse_dev_keys(os.getenv("MCP_DEV_KEYS", ""))),
     auth=AuthSettings(
         # No authorization server yet (phase 2); the field is required.
         issuer_url=PUBLIC_URL or f"http://{HOST}:{PORT}",
@@ -315,8 +326,7 @@ async def main() -> None:
     security = transport_security(HOST, PUBLIC_URL)  # config errors before any I/O
     await rate_limiter.init()
     token_crypto.init()
-    if not os.getenv("MCP_DEV_KEYS"):
-        print("⚠️  MCP_DEV_KEYS is empty — every request will get 401", flush=True)
+    await mcp_keys.create_indexes()
     print(f"✓ MCP on http://{HOST}:{PORT}/mcp (uploads {'ON' if ALLOW_UPLOAD else 'OFF'})", flush=True)
     await mcp.run_streamable_http_async(
         host=HOST,

@@ -56,6 +56,21 @@ stats =
     📅 **За день:** { $daily_used }/{ $daily_limit }
     📆 **За месяц:** { $monthly_used }/{ $monthly_limit }
 
+## /mcp — key for MCP connectors (Grok Bot, Claude)
+
+# $key is shown verbatim; keep it inside the `code` spans (tap to copy).
+mcp-key =
+    🔑 Ваш MCP-ключ — показывается только один раз, никому его не передавайте:
+    `{ $key }`
+
+    В Grok Bot, Claude или другом MCP-клиенте добавьте свой коннектор с заголовком:
+    `Authorization: Bearer { $key }`
+
+    /mcp ещё раз заменит ключ; /mcp revoke отключит его. /logout тоже отзывает ключ.
+mcp-url = Адрес коннектора: `{ $url }`
+mcp-revoked = MCP-ключ отозван. Коннекторы с ним перестают работать сразу.
+mcp-no-key = У вас нет MCP-ключа. Отправьте /mcp, чтобы создать его.
+
 ## Workout upload
 
 processing = Загружаю тренировку в Garmin Connect...

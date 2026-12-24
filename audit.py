@@ -22,7 +22,15 @@ auth_events_col = db["auth_events"]
 RETENTION_DAYS = int(os.getenv("AUTH_EVENTS_RETENTION_DAYS", "365"))
 
 EVENTS = frozenset(
-    {"login_success", "login_failure", "token_refresh", "token_decrypt", "logout"}
+    {
+        "login_success",
+        "login_failure",
+        "token_refresh",
+        "token_decrypt",
+        "logout",
+        "mcp_key_issue",   # /mcp created or replaced the user's MCP key
+        "mcp_key_revoke",  # /mcp revoke or /logout deleted it (detail says which)
+    }
 )
 
 
