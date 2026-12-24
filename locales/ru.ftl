@@ -70,7 +70,7 @@ mcp-key =
     /mcp ещё раз заменит ключ; /mcp revoke отключит его. /logout тоже отзывает ключ.
 mcp-url = Адрес коннектора: `{ $url }`
 mcp-revoked = MCP-ключ отозван. Коннекторы с ним перестают работать сразу.
-mcp-no-key = У вас нет MCP-ключа. Отправьте /mcp, чтобы создать его.
+mcp-no-key = У вас нет MCP-ключа. Отправьте /mcp key, чтобы создать его.
 
 # Browser sign-in (MCP_OAUTH_ENABLED). $app is the name the app gave itself.
 mcp-connect =

@@ -67,7 +67,7 @@ mcp-key =
     /mcp again replaces the key; /mcp revoke turns it off. /logout revokes it too.
 mcp-url = Connector URL: `{ $url }`
 mcp-revoked = Your MCP key is revoked. Connectors using it stop working right away.
-mcp-no-key = You have no MCP key. Send /mcp to create one.
+mcp-no-key = You have no MCP key. Send /mcp key to create one.
 
 # Browser sign-in (MCP_OAUTH_ENABLED). $app is the name the app gave itself.
 mcp-connect =
