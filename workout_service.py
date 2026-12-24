@@ -19,9 +19,8 @@ though the input is the user's fault. The only spend is the ~$0.00002 Jev call,
 and a "thanks!" must not eat a workout from the user's quota.
 
 A workout that arrives already structured (upload_structured, from MCP agents)
-makes no LLM call but still consumes quota when uploaded: there the limit bounds
-how many workouts a looping agent can write to a Garmin account. It is never
-refunded, and previewing one (preview_structured) is free.
+makes no LLM call, so there is no spend to bound: it neither consumes quota nor
+is blocked by it.
 """
 
 import asyncio
@@ -211,17 +210,12 @@ def preview_structured(user_data: dict, workout: dict) -> dict:
 
 
 async def upload_structured(user_id: int, user_data: dict, workout: dict) -> Outcome:
-    """Upload an already-validated workout dict: process_workout minus the parsing.
+    """Upload an already-validated workout dict: process_workout minus the
+    parsing and the quota that pays for it.
 
     Same caller contract as process_workout (single-flighting, user_data may be
     updated with a refreshed token).
     """
-    try:
-        await consume(user_id)
-    except RateLimitExceeded as e:
-        return Failure(FailureCode.RATE_LIMITED, str(e), rate_limit=e)
-    except RateLimiterUnavailable:
-        return Failure(FailureCode.LIMITER_DOWN)
     start = time.monotonic()
     # There is no user text to log; the workout itself is in workout_json.
     return await _upload(user_id, user_data, "[json]", preview_structured(user_data, workout), start)

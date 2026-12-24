@@ -7,6 +7,7 @@ cmd-start = Log in to Garmin Connect
 cmd-settings = Workout settings
 cmd-language = Change language
 cmd-stats = Usage stats
+cmd-mcp = Connect Claude, Grok and other AI apps
 cmd-logout = Log out
 
 ## /start, login

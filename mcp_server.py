@@ -231,9 +231,8 @@ mcp = MCPServer(
         "if you can work out the structure yourself, send JSON with create_workout_from_json "
         "(preview_workout_from_json checks it for free). Otherwise pass the user's plan text "
         "as written (e.g. '10' WU, 6x400 @ 3:50 r90s, CD') to create_workout, which parses "
-        "it. Use one or the other for a workout, not both. Everything except "
-        "preview_workout_from_json and the read-only account tools counts against the "
-        "user's quota."
+        "it. Use one or the other for a workout, not both. Only the "
+        "text tools (preview_workout, create_workout) count against the user's quota."
     ),
     **_auth_kwargs,
 )
@@ -307,7 +306,7 @@ async def whoami() -> WhoAmI:
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
 async def get_usage() -> Usage:
-    """The user's workout quota: used and limit per hourly/daily/monthly window."""
+    """The user's quota for the text tools (the JSON tools have none): used and limit per hourly/daily/monthly window."""
     uid = current_user_id()
     try:
         stats = await rate_limiter.get_user_stats(uid)
@@ -354,8 +353,7 @@ async def create_workout_from_json(workout: WorkoutInput) -> Created:
     """Create a Garmin Connect workout in the user's account from JSON you structured
     yourself, and return its link. Units are metres, seconds and min:sec per km.
     Invalid JSON returns an error naming the field: fix it and call again, nothing was
-    created or counted. A successful call creates a new workout every time. Counts
-    against quota."""
+    created. A successful call creates a new workout every time. No AI call, no quota."""
     return await _create(
         workout_service.upload_structured, workout.to_workout(), preview_tool="preview_workout_from_json"
     )

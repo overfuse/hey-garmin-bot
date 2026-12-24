@@ -221,7 +221,7 @@ async def test_json_preview_is_free_and_matches_what_create_uploads(garmin):
     assert not r.is_error, _text(r)
     assert r.structured_content["workout_id"] == "777"
     assert garmin["uploads"] == [previewed]
-    assert garmin["consumed"] == 1
+    assert garmin["consumed"] == 0
     assert [(e["workout_json"], e["garmin_workout_id"]) for e in garmin["logs"]] == [(previewed, "777")]
     assert UID not in mcp_server._inflight
 
@@ -254,14 +254,14 @@ async def test_json_errors_name_the_problem_and_cost_nothing(garmin, step, says)
 
 
 @pytest.mark.asyncio
-async def test_json_create_is_rate_limited(garmin, monkeypatch):
+async def test_json_create_works_when_over_quota(garmin, monkeypatch):
     async def over(uid):
         raise RateLimitExceeded("hourly", 10, 60)
 
     monkeypatch.setattr(workout_service, "consume", over)
     r = await _call("create_workout_from_json", JSON_WORKOUT)
-    assert r.is_error and "rate_limited:" in _text(r)
-    assert garmin["uploads"] == []
+    assert not r.is_error, _text(r)
+    assert len(garmin["uploads"]) == 1
 
 
 @pytest.mark.asyncio

@@ -113,7 +113,7 @@ separate API doc or skill to keep in sync.
 | `get_history(limit=10)` | `workout_log.get_user_workout_history` | read-only | Prompt, workout ID, error, timestamp. |
 | `get_prefs()` | `prefs.resolve(user["prefs"])` | read-only | |
 | `set_prefs(**partial)` | `prefs.is_valid` + `user.set_prefs` | `readOnlyHint: false` | **Merge** over stored prefs, exactly like `PUT /api/prefs`. Never require, rename or repurpose a key (see CLAUDE.md, Mini App compatibility). |
-| `create_workout_from_json(workout)` | `workout_service.upload_structured` | `readOnlyHint: false` | The client model writes the JSON itself, so there's no LLM call on our side. Schema and field docs: `workout_input.py` (strict: unknown keys are errors). Prefs, conversion and logging as for text. Consumes quota, to bound uploads by a looping agent; invalid JSON is rejected before quota. |
+| `create_workout_from_json(workout)` | `workout_service.upload_structured` | `readOnlyHint: false` | The client model writes the JSON itself, so there's no LLM call on our side. Schema and field docs: `workout_input.py` (strict: unknown keys are errors). Prefs, conversion and logging as for text. **No quota**: there is no LLM spend to bound. |
 | `preview_workout_from_json(workout)` | `workout_service.preview_structured` | read-only | The same JSON with the user's prefs applied. No LLM, no upload, **no quota**. |
 
 `process_workout` hooks:

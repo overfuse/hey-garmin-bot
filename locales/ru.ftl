@@ -8,6 +8,7 @@ cmd-start = Войти в Garmin Connect
 cmd-settings = Настройки тренировок
 cmd-language = Сменить язык
 cmd-stats = Статистика использования
+cmd-mcp = Подключить Claude, Grok и другие ИИ
 cmd-logout = Выйти
 
 ## /start, login

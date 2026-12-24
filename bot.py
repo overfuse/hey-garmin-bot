@@ -106,7 +106,7 @@ _PROGRESS_MSG: dict[Progress, str] = {
 
 # Commands listed under the menu button, in display order. Each needs a
 # cmd-<name> description in locales/*.ftl.
-_MENU_COMMANDS = ("settings", "language", "stats", "start", "logout")
+_MENU_COMMANDS = ("settings", "language", "stats", "mcp", "start", "logout")
 
 # /language buttons. Each label is in its own language, so a user stuck in
 # the wrong one can still find theirs.
