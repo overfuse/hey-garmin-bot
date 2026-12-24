@@ -3,7 +3,8 @@
 Researched 2026-12-11. Status (2026-12-24): **live on Railway** with per-user
 keys from the bot's `/mcp` command, verified with Claude Code as the client.
 Left in phase 1: the shared Redis lock, `get_history`, `get_prefs`/`set_prefs`.
-OAuth (phase 3) is not started.
+OAuth (phase 3) is built; it turns on when the Telegram login variables are set
+(see "Phase 3").
 
 ## Build plan
 
@@ -12,7 +13,7 @@ OAuth (phase 3) is not started.
 | 0 — prototype | `mcp_server.py`: Streamable HTTP, bearer **dev keys from env** (`MCP_DEV_KEYS`), tools `whoami` / `get_usage` / `preview_workout` / `create_workout` (refused unless `MCP_ALLOW_UPLOAD=1`), in-process single-flight; in-memory + ASGI tests; Claude Code connected | ✅ 2026-12-11 |
 | 1 — real users | ✅ per-user keys: `/mcp` (issue/replace), `/mcp revoke`, revoked on `/logout`; SHA-256 in their own `mcp_keys` collection (`mcp_keys.py`); `KeyVerifier` checks dev keys then Mongo; `scripts/mcp_issue_key.py`. **Still to do:** Redis single-flight lock shared with `bot.py`; `get_history`, `get_prefs`/`set_prefs`; `source: "mcp"` in workout logs | keys ✅ 2026-12-24 |
 | 2 — deploy | Railway service (code ready: `PORT`, `/healthz`, Host allow-list), public HTTPS route, `MCP_PUBLIC_URL`, smoke test against prod, Grok Bot custom connector | live, tested with Claude Code ✅ 2026-12-24; Grok Bot connector not tried |
-| 3 — OAuth | authorization server + Telegram Login Widget; swap `KeyVerifier` for an OAuth `TokenVerifier` | when needed |
+| 3 — OAuth | authorization server + Telegram OpenID Connect login: `mcp_oauth.py` (pages, SDK provider), `mcp_oauth_store.py` (Mongo) | code ✅ 2026-12-24, tested locally with Claude Code; needs the BotFather setup below |
 
 ## Running the prototype locally
 
@@ -166,18 +167,41 @@ AES-GCM-encrypted with AAD bound to it (`token_crypto._aad`).
   the hash up in Mongo. Unknown key → 401. User without `garmin_auth*` → a tool
   error telling them to log in through the bot.
 
-### Phase 3 — OAuth 2.1 (when one-click Connect or grok.com support is needed)
+### Phase 3 — OAuth 2.1 (browser sign-in)
 
-- The MCP server becomes an OAuth **resource server**. The Python SDK's
-  FastMCP verifies tokens through a `TokenVerifier` and serves the
-  RFC 9728 protected-resource metadata. It doesn't issue tokens.
-- Needs an authorization server with DCR: `/register`, `/authorize`,
-  `/token`, and `/.well-known/oauth-authorization-server`. The `/authorize`
-  page signs the user in with the **Telegram Login Widget** (verify its hash
-  the same way as `tg_init_data.py`), then issues a code bound to
-  `telegram_id`.
-- Real work (consent page, code/refresh storage in Redis/Mongo, PKCE). Don't
-  build it until the API key isn't enough.
+The user gives the agent only the server URL. The agent registers itself (DCR),
+a browser opens, the user signs in with Telegram and taps Allow.
+
+- The MCP server is both resource server and authorization server. The SDK
+  serves `/register`, `/authorize`, `/token` and both `/.well-known/` documents;
+  `mcp_oauth.Provider` backs them and `mcp_oauth.SignIn` adds `/oauth/start`,
+  `/oauth/callback` and `/oauth/consent`. Threats and defences are listed in the
+  `mcp_oauth.py` docstring.
+- Identity is [Telegram's OpenID Connect login](https://core.telegram.org/bots/telegram-login),
+  not the archived Login Widget: it needs its own client secret rather than the
+  bot token. The Telegram user id is the `id` claim (scope `profile`), not `sub`.
+- Access tokens (`hgo_…`) last 1 hour. Refresh tokens (`hgr_…`) are single-use,
+  with 60 s of grace for retries; a later reuse deletes the grant. An app unused
+  for 90 days is signed out. Only hashes are stored.
+- One grant per connected app. `/mcp` in the bot lists them with a Disconnect
+  button each; `/logout` deletes them all.
+- `/mcp` keys keep working beside it, for clients without a browser sign-in.
+- Not supported: Client ID Metadata Documents (clients fall back to DCR) and
+  `/revoke` (the SDK's handler rejects clients without a secret, which most are).
+
+**Setup**
+1. @BotFather mini app → the bot → *Login Widget* → Allowed URLs: add
+   `<MCP_PUBLIC_URL>/oauth/callback`. BotFather shows a Client ID and Secret.
+2. `mcp` service: `TELEGRAM_OIDC_CLIENT_ID`, `TELEGRAM_OIDC_CLIENT_SECRET`. Both or
+   neither: with one of them the server refuses to start. Unset turns OAuth off
+   and refuses its tokens.
+3. Bot service: `MCP_OAUTH_ENABLED=1` and `MCP_PUBLIC_URL`. `/mcp` then explains the
+   browser sign-in and lists apps, and `/mcp key` issues a key. Unset, `/mcp`
+   issues a key as before.
+
+**Test:** `tests/test_mcp_oauth.py` runs the whole flow against a real `mongod`
+(skipped if it isn't installed) and a mocked Telegram. With a real client:
+`claude mcp add --transport http <name> <url>/mcp`, then `claude mcp login <name>`.
 
 ---
 
@@ -230,7 +254,8 @@ today.
 | `MCP_DEV_KEYS` | leave unset in prod: users get keys from `/mcp`. Only for local runs. |
 | `MCP_ALLOW_UPLOAD` | unset at first (preview only); `1` once previews look right. |
 
-Telegram variables (`TELEGRAM_*`, `WEBAPP_URL`) aren't needed.
+`TELEGRAM_OIDC_CLIENT_ID` and `TELEGRAM_OIDC_CLIENT_SECRET` turn on the browser sign-in
+(Phase 3). The bot's own `TELEGRAM_*` variables and `WEBAPP_URL` aren't needed.
 
 **Bot service:** optionally set `MCP_PUBLIC_URL=https://${{mcp.RAILWAY_PUBLIC_DOMAIN}}`
 (`mcp` = the MCP service's name) so `/mcp` also shows the connector URL. Both
@@ -372,7 +397,7 @@ connector in Grok Bot.
    button.
 6. docker-compose service, public route, deploy; Inspector smoke test against
    prod; add the connector in Grok Bot.
-7. *(Later)* OAuth 2.1 + Telegram Login Widget; optional `source` field in
+7. ✅ OAuth 2.1 + Telegram login (phase 3). *(Later)* optional `source` field in
    workout logs.
 
 ## Open questions

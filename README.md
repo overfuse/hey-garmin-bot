@@ -36,6 +36,9 @@ Try it live: [HeyGarminBot on Telegram](https://t.me/HeyGarminBot)
 ├── workout_service.py  # Core use case: quota → parse → upload → refresh, typed outcomes
 ├── workout_ai/         # Workout parser: providers, config, and the LLM concurrency gate
 ├── workout_input.py    # Workout JSON that MCP agents write themselves (strict schema)
+├── mcp_server.py       # MCP server for Claude, Grok Bot and other agents (see MCP.md)
+├── mcp_oauth.py        # Its browser sign-in: Telegram login and consent page
+├── mcp_oauth_store.py  # Connected apps, codes and tokens in MongoDB
 ├── garmin.py           # Garmin Connect API integration
 ├── garmin_convert.py   # Workout JSON to Garmin format converter
 ├── rate_limiter.py     # Redis-based rate limiting with fallback

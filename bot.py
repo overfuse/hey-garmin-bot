@@ -22,6 +22,7 @@ from pyrogram.types import (
 )
 
 import mcp_keys
+import mcp_oauth_store
 import prefs
 import session
 import token_crypto
@@ -65,6 +66,10 @@ WEBAPP_URL = os.getenv("WEBAPP_URL", "")
 # Public URL of the MCP server (the mcp service's MCP_PUBLIC_URL, no path).
 # Optional: /mcp shows the connector URL only when it's set.
 MCP_PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", "").rstrip("/")
+# Set to 1 once the mcp service has its TELEGRAM_OIDC_* variables: /mcp then
+# explains the browser sign-in and lists connected apps, and only "/mcp key"
+# issues a key. Unset, /mcp issues a key as before.
+MCP_OAUTH_ENABLED = os.getenv("MCP_OAUTH_ENABLED", "") == "1" and bool(MCP_PUBLIC_URL)
 
 # States
 AWAIT_USERNAME = "await_username"
@@ -151,6 +156,8 @@ async def logout_handler(client: Client, message: Message):
         # The MCP key acts for this account too; logging out must turn it off.
         if await mcp_keys.revoke(user_id):
             await log_auth_event(user_id, "mcp_key_revoke", detail="logout")
+        if await mcp_oauth_store.delete_all(user_id):
+            await log_auth_event(user_id, "mcp_app_disconnect", detail="logout")
         await log_auth_event(user_id, "logout")
         # Honest copy: there is no revocation endpoint reachable from this flow
         # (scraped SSO session, not a registered OAuth app), so deleting our copy
@@ -196,9 +203,40 @@ async def language_chosen(client: Client, query: CallbackQuery):
     await query.message.edit_text(t(lang, "language-saved"))
 
 
-# /mcp: issue (or replace) the key an MCP client — Grok Bot, Claude — uses to
-# act for this account. "/mcp revoke" deletes it. Only for users logged in to
-# Garmin: the key is worthless without a linked account.
+async def _mcp_apps(user_id: int, lang: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    """/mcp with browser sign-in on: how to connect, and a Disconnect button per app."""
+    apps = await mcp_oauth_store.list_grants(user_id)
+    text = t(lang, "mcp-connect", url=f"{MCP_PUBLIC_URL}/mcp")
+    if not apps:
+        return text, None
+    buttons = [
+        [
+            InlineKeyboardButton(
+                t(lang, "mcp-disconnect-button", app=app["client_name"], date=f"{app['created_at']:%d.%m.%Y}"),
+                callback_data=f"mcpx:{app['_id']}",
+            )
+        ]
+        for app in apps
+    ]
+    return text + "\n\n" + t(lang, "mcp-apps"), InlineKeyboardMarkup(buttons)
+
+
+@app.on_callback_query(filters.regex(r"^mcpx:([0-9a-f]{16})$"))
+async def mcp_disconnect(client: Client, query: CallbackQuery):
+    user_id = query.from_user.id
+    lang = _lang(await get_user(user_id))
+    # Scoped to the sender: a forged callback can't reach another user's app.
+    if await mcp_oauth_store.delete_grant(user_id, query.matches[0].group(1)):
+        await log_auth_event(user_id, "mcp_app_disconnect", detail="button")
+    await query.answer(t(lang, "mcp-disconnected"))
+    text, markup = await _mcp_apps(user_id, lang)
+    await query.message.edit_text(text, reply_markup=markup)
+
+
+# /mcp: connect an MCP client — Grok Bot, Claude — to this account. Clients that
+# can't sign in through the browser use a key: "/mcp key" issues or replaces it,
+# "/mcp revoke" deletes it. Only for users logged in to Garmin: access is
+# worthless without a linked account.
 @app.on_message(filters.command("mcp") & filters.private)
 async def mcp_handler(client: Client, message: Message):
     user_id = message.from_user.id
@@ -214,6 +252,10 @@ async def mcp_handler(client: Client, message: Message):
 
     if not (user_data and user_data.get("state") == AUTHORIZED and has_garmin_auth(user_data)):
         return await message.reply(t(lang, "not-logged-in"))
+
+    if MCP_OAUTH_ENABLED and args[:1] != ["key"]:
+        text, markup = await _mcp_apps(user_id, lang)
+        return await message.reply(text, reply_markup=markup)
 
     key = await mcp_keys.issue(user_id)
     await log_auth_event(user_id, "mcp_key_issue")
@@ -389,7 +431,8 @@ async def startup():
     await create_workout_indexes()
     await create_audit_indexes()
     await mcp_keys.create_indexes()
-    print("✓ Mongo indexes created (users, workout_logs, auth_events, mcp_keys)")
+    await mcp_oauth_store.create_indexes()
+    print("✓ Mongo indexes created (users, workout_logs, auth_events, mcp_keys, mcp_oauth_*)")
 
 
 async def shutdown():

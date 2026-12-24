@@ -71,6 +71,41 @@ mcp-url = Адрес коннектора: `{ $url }`
 mcp-revoked = MCP-ключ отозван. Коннекторы с ним перестают работать сразу.
 mcp-no-key = У вас нет MCP-ключа. Отправьте /mcp, чтобы создать его.
 
+# Browser sign-in (MCP_OAUTH_ENABLED). $app is the name the app gave itself.
+mcp-connect =
+    🔌 **Подключить Claude, Grok Bot или другого агента**
+
+    Добавьте свой коннектор (MCP-сервер) с этим адресом:
+    `{ $url }`
+
+    Откроется браузер: войдите через Telegram и нажмите «Разрешить». Копировать ключ не нужно.
+
+    Если агент не умеет входить через браузер, /mcp key создаст для него ключ.
+mcp-apps = **Подключённые приложения.** Нажмите, чтобы отключить:
+mcp-disconnect-button = ✖️ { $app } ({ $date })
+mcp-disconnected = Отключено
+
+## Browser sign-in pages (mcp_oauth.py). Plain text: no markdown.
+
+oauth-ask-title = Разрешить { $app } доступ к вашему аккаунту Hey Garmin?
+oauth-ask-can = Приложение сможет:
+oauth-ask-create = создавать тренировки в вашем Garmin Connect
+oauth-ask-read = видеть настройки тренировок, расход лимита и ваш Telegram ID
+oauth-ask-cannot = Пароль от Garmin оно не увидит.
+oauth-ask-account = Вход через Telegram
+oauth-ask-destination = Доступ получит
+oauth-this-computer = приложение на этом компьютере
+oauth-allow = Разрешить
+oauth-deny = Отмена
+oauth-ask-note = Разрешайте, только если вы сами сейчас подключаете это приложение. Отключить его можно в любой момент: отправьте боту /mcp.
+oauth-no-garmin-title = Сначала войдите в Garmin
+oauth-no-garmin-text = К вашему Telegram ещё не привязан Garmin. Откройте бота, отправьте /start и войдите, затем обновите эту страницу.
+oauth-open-bot = Открыть @HeyGarminBot
+oauth-expired-title = Время входа истекло
+oauth-expired-text = Вернитесь к агенту и подключитесь заново. На вход даётся 10 минут, и закончить его нужно в том же браузере.
+oauth-telegram-failed-title = Не удалось войти через Telegram
+oauth-telegram-failed-text = Вернитесь к агенту и подключитесь заново. Если не получается, попробуйте позже.
+
 ## Workout upload
 
 processing = Загружаю тренировку в Garmin Connect...

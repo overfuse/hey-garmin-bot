@@ -108,6 +108,12 @@ def botenv(monkeypatch, keys):
     monkeypatch.setattr(bot, "delete_user", fake_delete_user)
     monkeypatch.setattr(bot, "log_auth_event", fake_log)
     monkeypatch.setattr(bot, "MCP_PUBLIC_URL", "")
+    monkeypatch.setattr(bot, "MCP_OAUTH_ENABLED", False)
+
+    async def no_apps(uid):
+        return 0
+
+    monkeypatch.setattr(bot.mcp_oauth_store, "delete_all", no_apps)
     return users, events
 
 
@@ -131,6 +137,21 @@ async def test_mcp_shows_connector_url_when_configured(botenv, monkeypatch):
     msg = FakeMessage(42, ["mcp"])
     await bot.mcp_handler(None, msg)
     assert "`https://mcp.example.com/mcp`" in msg.replies[0]
+
+
+@pytest.mark.asyncio
+async def test_with_browser_sign_in_only_mcp_key_issues_a_key(botenv, keys, monkeypatch):
+    async def no_grants(uid):
+        return []
+
+    monkeypatch.setattr(bot, "MCP_OAUTH_ENABLED", True)
+    monkeypatch.setattr(bot, "MCP_PUBLIC_URL", "https://mcp.example.com")
+    monkeypatch.setattr(bot.mcp_oauth_store, "list_grants", no_grants)
+    plain, key = FakeMessage(42, ["mcp"]), FakeMessage(42, ["mcp", "key"])
+    await bot.mcp_handler(None, plain)
+    assert keys.docs == [] and "https://mcp.example.com/mcp" in plain.replies[0]
+    await bot.mcp_handler(None, key)
+    assert await mcp_keys.lookup(_key_in(key.replies[0])) == 42
 
 
 @pytest.mark.asyncio

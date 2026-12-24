@@ -68,6 +68,41 @@ mcp-url = Connector URL: `{ $url }`
 mcp-revoked = Your MCP key is revoked. Connectors using it stop working right away.
 mcp-no-key = You have no MCP key. Send /mcp to create one.
 
+# Browser sign-in (MCP_OAUTH_ENABLED). $app is the name the app gave itself.
+mcp-connect =
+    🔌 **Connect Claude, Grok Bot or another agent**
+
+    Add a custom connector (MCP server) with this URL:
+    `{ $url }`
+
+    Your browser opens, you sign in with Telegram and tap Allow. There is no key to copy.
+
+    If your agent can't sign in through the browser, /mcp key creates a key for it.
+mcp-apps = **Connected apps.** Tap one to disconnect it:
+mcp-disconnect-button = ✖️ { $app } ({ $date })
+mcp-disconnected = Disconnected
+
+## Browser sign-in pages (mcp_oauth.py). Plain text: no markdown.
+
+oauth-ask-title = Allow { $app } to use your Hey Garmin account?
+oauth-ask-can = It will be able to:
+oauth-ask-create = create workouts in your Garmin Connect account
+oauth-ask-read = see your workout settings, your usage and your Telegram ID
+oauth-ask-cannot = It won't see your Garmin password.
+oauth-ask-account = Signed in with Telegram as
+oauth-ask-destination = Access goes to
+oauth-this-computer = an app on this computer
+oauth-allow = Allow
+oauth-deny = Cancel
+oauth-ask-note = Only allow this if you just started connecting it yourself. You can disconnect it any time by sending /mcp to the bot.
+oauth-no-garmin-title = Log in to Garmin first
+oauth-no-garmin-text = Your Telegram account has no Garmin login yet. Open the bot, send /start and log in, then reload this page.
+oauth-open-bot = Open @HeyGarminBot
+oauth-expired-title = This sign-in has expired
+oauth-expired-text = Go back to your agent and connect again. A sign-in lasts 10 minutes and must be finished in the browser that started it.
+oauth-telegram-failed-title = Telegram sign-in didn't work
+oauth-telegram-failed-text = Go back to your agent and connect again. If it keeps failing, try later.
+
 ## Workout upload
 
 processing = Uploading your workout to Garmin Connect...

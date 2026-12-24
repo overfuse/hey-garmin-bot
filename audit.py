@@ -30,6 +30,8 @@ EVENTS = frozenset(
         "logout",
         "mcp_key_issue",   # /mcp created or replaced the user's MCP key
         "mcp_key_revoke",  # /mcp revoke or /logout deleted it (detail says which)
+        "mcp_app_connect",     # an app was allowed in the browser sign-in (detail: its name)
+        "mcp_app_disconnect",  # /mcp button or /logout (detail says which)
     }
 )
 

@@ -5,11 +5,11 @@ core: workout_service.process_workout owns quota → parse → upload → refres
 this module only maps MCP calls in and typed Outcomes out. Garmin login stays
 in Telegram — no Garmin password ever passes through here.
 
-Auth is a bearer key that resolves to a telegram_id, plugged in through the
-SDK's TokenVerifier seam so OAuth (phase 3) swaps the verifier, not the tools.
-Users get a key from the bot's /mcp command (mcp_keys.py: hashed, one per
-user, in Mongo). MCP_DEV_KEYS="key1:telegram_id,..." adds static keys checked
-first, for local runs without issuing a key.
+Auth is a bearer credential that resolves to a telegram_id. Either an OAuth token
+from the browser sign-in (mcp_oauth.py; on when TELEGRAM_OIDC_CLIENT_ID and
+TELEGRAM_OIDC_CLIENT_SECRET are set), or a key from the bot's /mcp command
+(mcp_keys.py: hashed, one per user, in Mongo). MCP_DEV_KEYS="key1:telegram_id,..."
+adds static keys checked first, for local runs without issuing a key.
 
 Two ways in: free text (preview_workout / create_workout, parsed by our LLM) and
 JSON the client model structured itself (*_from_json, no LLM; the schema is
@@ -26,6 +26,7 @@ Run locally (needs Mongo: docker compose up -d mongo):
 import asyncio
 import hmac
 import os
+from datetime import timezone
 from typing import Any, TypedDict
 from urllib.parse import urlsplit
 
@@ -36,7 +37,7 @@ load_dotenv()
 
 from mcp.server.auth.middleware.auth_context import get_access_token  # noqa: E402
 from mcp.server.auth.provider import AccessToken  # noqa: E402
-from mcp.server.auth.settings import AuthSettings  # noqa: E402
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
@@ -45,6 +46,8 @@ from starlette.requests import Request  # noqa: E402
 from starlette.responses import PlainTextResponse  # noqa: E402
 
 import mcp_keys  # noqa: E402
+import mcp_oauth  # noqa: E402
+import mcp_oauth_store  # noqa: E402
 import prefs  # noqa: E402
 import rate_limiter  # noqa: E402
 import token_crypto  # noqa: E402
@@ -105,11 +108,12 @@ def _parse_dev_keys(raw: str) -> dict[str, int]:
 
 
 class KeyVerifier:
-    """Bearer key → telegram_id: static dev keys first, then the /mcp keys in Mongo."""
+    """Bearer credential → telegram_id: static dev keys, then OAuth tokens and /mcp keys in Mongo."""
 
-    def __init__(self, dev_keys: dict[str, int], lookup=mcp_keys.lookup):
+    def __init__(self, dev_keys: dict[str, int], lookup=mcp_keys.lookup, find_grant=None):
         self._dev_keys = dev_keys
         self._lookup = lookup
+        self._find_grant = find_grant  # None: OAuth is off, its tokens are refused
 
     async def verify_token(self, token: str) -> AccessToken | None:
         # Compare against every dev key so timing doesn't reveal which one is close.
@@ -117,6 +121,8 @@ class KeyVerifier:
         for key, tid in self._dev_keys.items():
             if hmac.compare_digest(key.encode(), token.encode()):
                 match = tid
+        if match is None and token.startswith(mcp_oauth_store.ACCESS_PREFIX):
+            return await self._verify_oauth(token)
         if match is None:
             try:
                 match = await asyncio.wait_for(self._lookup(token), DB_TIMEOUT_S)
@@ -128,6 +134,48 @@ class KeyVerifier:
         if match is None:
             return None
         return AccessToken(token=token, client_id="api-key", scopes=[], subject=str(match))
+
+    async def _verify_oauth(self, token: str) -> AccessToken | None:
+        if self._find_grant is None:
+            return None
+        try:
+            found = await asyncio.wait_for(self._find_grant(token), DB_TIMEOUT_S)
+        except Exception as e:
+            print(f"[mcp auth] token lookup failed: {type(e).__name__}: {e}", flush=True)
+            return None
+        if found is None:
+            return None
+        grant, expires_at = found
+        return AccessToken(
+            token=token,
+            client_id=grant["client_id"],
+            scopes=grant["scopes"],
+            expires_at=int(expires_at.replace(tzinfo=timezone.utc).timestamp()),
+            subject=str(grant["telegram_id"]),
+        )
+
+
+def build_auth(base_url: str, dev_keys: dict[str, int], client_id: str, client_secret: str):
+    """(MCPServer auth kwargs, sign-in pages or None). OAuth is on when Telegram login is configured."""
+    if bool(client_id) != bool(client_secret):
+        raise RuntimeError("Set both TELEGRAM_OIDC_CLIENT_ID and TELEGRAM_OIDC_CLIENT_SECRET, or neither.")
+    base_url = base_url.rstrip("/")
+    if not client_id:
+        # Keys only. issuer_url is a required field; nothing is served at it.
+        settings = AuthSettings(issuer_url=base_url, resource_server_url=None)
+        return {"token_verifier": KeyVerifier(dev_keys), "auth": settings}, None
+    resource_url = f"{base_url}/mcp"
+    verifier = KeyVerifier(dev_keys, find_grant=mcp_oauth_store.find_by_access)
+    settings = AuthSettings(
+        issuer_url=base_url,
+        resource_server_url=resource_url,
+        # Tokens are opaque and come from our own store, so each is for this server.
+        validate_token_resource=False,
+        client_registration_options=ClientRegistrationOptions(enabled=True),
+    )
+    provider = mcp_oauth.Provider(base_url, resource_url, verifier.verify_token)
+    telegram = mcp_oauth.TelegramLogin(client_id, client_secret, base_url + mcp_oauth.CALLBACK_PATH)
+    return {"auth_server_provider": provider, "auth": settings}, mcp_oauth.SignIn(base_url, telegram)
 
 
 def current_user_id() -> int:
@@ -169,6 +217,13 @@ def _failure_message(f: Failure) -> str:
     return msg
 
 
+_auth_kwargs, sign_in = build_auth(
+    PUBLIC_URL or f"http://{HOST}:{PORT}",
+    _parse_dev_keys(os.getenv("MCP_DEV_KEYS", "")),
+    os.getenv("TELEGRAM_OIDC_CLIENT_ID", "").strip(),
+    os.getenv("TELEGRAM_OIDC_CLIENT_SECRET", "").strip(),
+)
+
 mcp = MCPServer(
     name="hey-garmin",
     instructions=(
@@ -180,13 +235,13 @@ mcp = MCPServer(
         "preview_workout_from_json and the read-only account tools counts against the "
         "user's quota."
     ),
-    token_verifier=KeyVerifier(_parse_dev_keys(os.getenv("MCP_DEV_KEYS", ""))),
-    auth=AuthSettings(
-        # No authorization server yet (phase 3); the field is required.
-        issuer_url=PUBLIC_URL or f"http://{HOST}:{PORT}",
-        resource_server_url=None,
-    ),
+    **_auth_kwargs,
 )
+
+if sign_in is not None:
+    for _path, _methods, _handler in sign_in.routes:
+        mcp.custom_route(_path, methods=_methods)(_handler)
+
 
 class WhoAmI(TypedDict):
     telegram_id: int
@@ -335,7 +390,12 @@ async def main() -> None:
     await rate_limiter.init()
     token_crypto.init()
     await mcp_keys.create_indexes()
-    print(f"✓ MCP on http://{HOST}:{PORT}/mcp (uploads {'ON' if ALLOW_UPLOAD else 'OFF'})", flush=True)
+    await mcp_oauth_store.create_indexes()
+    print(
+        f"✓ MCP on http://{HOST}:{PORT}/mcp (uploads {'ON' if ALLOW_UPLOAD else 'OFF'}, "
+        f"browser sign-in {'ON' if sign_in else 'OFF'})",
+        flush=True,
+    )
     await mcp.run_streamable_http_async(
         host=HOST,
         port=PORT,
