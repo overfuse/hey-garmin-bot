@@ -280,7 +280,7 @@ async def healthz(_: Request) -> PlainTextResponse:
 
 
 # Phase 0: one workout per user at a time, in this process only. Phase 1
-# moves this to a Redis lock shared with bot.py (MCP.md, "What has to change").
+# moves this to a Redis lock shared with bot.py (MCP.md, "Known gap: single-flight").
 _inflight: set[int] = set()
 
 

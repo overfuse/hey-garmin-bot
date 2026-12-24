@@ -1,6 +1,6 @@
 # Hey Garmin Bot
 
-A simple Telegram bot that allows users to import workout plans into their Garmin Connect account. Built with Python and Pyrogram, and uses MongoDB for persistent user storage.
+A Telegram bot that turns free-text running workouts into structured workouts in Garmin Connect. Built with Python and Pyrogram, with an LLM for parsing, MongoDB for storage and Redis for rate limiting.
 
 ## Demo
 
@@ -8,26 +8,54 @@ Try it live: [HeyGarminBot on Telegram](https://t.me/HeyGarminBot)
 
 ## Features
 
-- **User Login Flow**: Users authenticate with their Garmin Connect credentials via `/start`. Credentials are kept in a short-lived in-memory session and immediately discarded after exchanging for a Garmin session token.
-- **Workout Import**: Once authorized, any text message or workout plan sent to the bot is uploaded to the user's Garmin Connect account.
-- **AI-Powered Workout Generation**: Converts natural language workout descriptions into structured Garmin workouts using OpenAI GPT-4o-mini.
-- **Redis-Based Rate Limiting**: Sliding window rate limiting with Redis (falls back to in-memory or disabled for local dev).
-- **Workout Logging**: All prompts and results are logged to MongoDB with processing times and error tracking.
-- **Usage Statistics**: Users can check their API usage with the `/stats` command.
-- **Logout**: Users can remove their Garmin authorization with the `/logout` command.
-- **Language**: Replies are in Russian by default; `/language` (or the settings Mini App) switches to English. Copy lives in `locales/*.ftl` ([Fluent](https://projectfluent.org)).
-- **Session Management**: Temporary credentials are stored in a TTL cache with a 5-minute expiration to avoid persisting raw passwords.
-- **Persistent Storage**: User state, Garmin session tokens, and workout logs are stored in MongoDB via Motor (async MongoDB driver).
+- **Garmin Login**: Users log in with their Garmin Connect credentials via `/start`. The password is exchanged for a Garmin session token and never stored; the message containing it is deleted from the chat after login.
+- **Workout Import**: Once logged in, any workout plan sent as text is parsed by an LLM and uploaded to the user's Garmin Connect account. Messages that aren't a workout can be filtered out before parsing.
+- **Workout Settings**: `/settings` opens a Mini App for warm-up and cool-down handling, language and other preferences.
+- **AI Agents (MCP)**: Claude, Grok Bot and other agents can create workouts too. See [Connect an AI Agent](#connect-an-ai-agent-mcp).
+- **Usage Statistics**: Users can check how much of their quota is used with the `/stats` command.
+- **Logout**: Users can remove their Garmin login and disconnect agents with the `/logout` command.
+- **Language**: Replies are in Russian by default; `/language` (or `/settings`) switches to English. Copy lives in `locales/*.ftl` ([Fluent](https://projectfluent.org)).
+- **Rate Limiting**: Hourly, daily and monthly quotas per user, backed by Redis.
+- **Workout Logging**: Prompts and results are logged to MongoDB with processing times and errors, and expire after 90 days by default.
+
+## Connect an AI Agent (MCP)
+
+Claude, Grok Bot and other [MCP](https://modelcontextprotocol.io) clients can create workouts in your Garmin account through the same pipeline as the bot.
+
+1. Log in to Garmin in [the bot](https://t.me/HeyGarminBot) with `/start`. Garmin credentials never pass through MCP.
+2. Send `/mcp` to the bot. It replies with the server URL. Add it to your agent as a custom MCP server, for example in Claude Code:
+   ```bash
+   claude mcp add --transport http hey-garmin <server URL>
+   claude mcp login hey-garmin
+   ```
+3. Your browser opens: sign in with Telegram and tap **Allow**.
+
+Then ask the agent, for example: "Create this workout in Garmin: 10' WU, 6x400 @ 3:50 r90s, CD".
+
+| Tool | What it does | Uses quota |
+|---|---|---|
+| `create_workout_from_json` | Creates a workout the agent has structured itself | No |
+| `preview_workout_from_json` | Checks that JSON and shows what would be uploaded | No |
+| `create_workout` | Parses free text with the bot's AI and creates the workout | Yes |
+| `preview_workout` | Parses free text and shows the result without uploading | Yes |
+| `get_usage` | Shows your quota, shared with the bot | No |
+| `whoami` | Shows the linked account and your workout settings | No |
+
+Agents get the JSON schema and examples with the tool list, so they need no extra instructions. Your `/settings` apply to every workout.
+
+In the bot, `/mcp` shows the URL and your connected apps, with a button to disconnect each one. If a client can't sign in through the browser, `/mcp key` issues a key to send as `Authorization: Bearer <key>`, and `/mcp revoke` turns it off.
+
+To run the server yourself, see [MCP.md](MCP.md).
 
 ## Tech Stack
 
-- **Language:** Python 3.11
-- **Telegram Framework:** [Pyrogram](https://docs.pyrogram.org/)
-- **AI Model:** OpenAI GPT-4o-mini
-- **Async MongoDB:** [Motor](https://motor.readthedocs.io/)
-- **Redis:** Async Redis client for rate limiting
-- **In-Memory Cache:** [cachetools](https://cachetools.readthedocs.io/)
-- **Containerization:** Docker & Docker Compose
+- **Language:** Python 3.13, managed with [uv](https://docs.astral.sh/uv/)
+- **Telegram:** [Pyrogram](https://docs.pyrogram.org/), with an [aiohttp](https://docs.aiohttp.org/) server for the Mini App
+- **LLM:** Anthropic Claude Haiku 5.5 by default, or OpenAI (`WORKOUT_AI_PROVIDER`)
+- **MCP:** the official [Python SDK](https://py.sdk.modelcontextprotocol.io/)
+- **Database:** MongoDB via [Motor](https://motor.readthedocs.io/)
+- **Rate limits and login state:** Redis
+- **Containers:** Docker & Docker Compose
 
 ## Repository Structure
 
@@ -39,15 +67,21 @@ Try it live: [HeyGarminBot on Telegram](https://t.me/HeyGarminBot)
 ├── mcp_server.py       # MCP server for Claude, Grok Bot and other agents (see MCP.md)
 ├── mcp_oauth.py        # Its browser sign-in: Telegram login and consent page
 ├── mcp_oauth_store.py  # Connected apps, codes and tokens in MongoDB
-├── garmin.py           # Garmin Connect API integration
+├── mcp_keys.py         # Per-user MCP keys, for clients without browser sign-in
+├── webapp_server.py    # Serves the settings Mini App and its API
+├── webapp/             # The Mini App page
+├── prefs.py            # User preferences: catalog, defaults, enforcement
+├── locales/            # Bot copy in Russian and English (Fluent)
+├── garmin.py           # Garmin Connect login and workout upload
+├── token_crypto.py     # Encryption of stored Garmin tokens
 ├── garmin_convert.py   # Workout JSON to Garmin format converter
-├── rate_limiter.py     # Redis-based rate limiting with fallback
+├── rate_limiter.py     # Redis-based per-user quotas
 ├── db.py               # Shared MongoDB client (users, workout logs, audit events)
 ├── redis_conn.py       # Shared Redis handle (limiter + login session storage)
 ├── workout_log.py      # MongoDB workout logging
 ├── user.py             # User CRUD helpers for MongoDB
-├── session.py          # Temporary session storage
-├── workout_schema.json # JSON Schema for workout validation
+├── session.py          # Login state between the two prompts (Redis, 5 minutes)
+├── workout_schema.json # JSON Schema of the parsed workout
 ├── SYSTEM_PROMPT.md    # AI prompt for workout parsing
 ├── evals/              # Multi-provider eval suite for the parser (see evals/README.md)
 ├── Dockerfile          # Docker image definition
@@ -65,6 +99,7 @@ Try it live: [HeyGarminBot on Telegram](https://t.me/HeyGarminBot)
 - Docker & Docker Compose installed
 - [uv](https://docs.astral.sh/uv/) installed (for local development)
 - Telegram Bot credentials: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_BOT_TOKEN`
+- An Anthropic API key (or an OpenAI one)
 
 ### Environment Variables
 
@@ -76,8 +111,10 @@ TELEGRAM_API_ID=123456
 TELEGRAM_API_HASH=abcdef1234567890
 TELEGRAM_BOT_TOKEN=123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11
 
-# OpenAI
-OPENAI_API_KEY=sk-proj-...
+# Workout parser. Only the selected provider's key is needed.
+ANTHROPIC_API_KEY=sk-ant-...
+# WORKOUT_AI_PROVIDER=claude   # or "openai", with OPENAI_API_KEY
+# WORKOUT_AI_MODEL=            # overrides the provider's default model
 
 # Not-a-workout pre-gate (optional; TypeSafe Jev via OpenRouter). Unset → gate
 # is OFF; set but failing → skipped per message (circuit breaker). Defaults shown.
@@ -91,8 +128,11 @@ OPENROUTER_API_KEY=sk-or-...
 # MongoDB
 MONGODB_URI=mongodb://mongo:27017
 
-# Redis (optional - leave empty to disable rate limiting for local dev)
+# Redis (required — or set RATE_LIMIT_DISABLED=1 explicitly for local dev)
 REDIS_URL=redis://redis:6379/0
+
+# Public HTTPS URL of the settings Mini App (optional; /settings needs it)
+# WEBAPP_URL=https://...
 
 # Rate Limiting (optional, defaults shown)
 RATE_LIMIT_HOURLY=10
@@ -107,6 +147,8 @@ TOKEN_ENC_KEY=<base64 32-byte key>
 WORKOUT_LOG_RETENTION_DAYS=90
 AUTH_EVENTS_RETENTION_DAYS=365
 ```
+
+The MCP server's variables are listed in [MCP.md](MCP.md).
 
 ### Run with Docker Compose
 
@@ -133,7 +175,7 @@ AUTH_EVENTS_RETENTION_DAYS=365
    ```bash
    uv sync
    ```
-2. Ensure MongoDB is running locally on `mongodb://localhost:27017`.
+2. Start MongoDB on `mongodb://localhost:27017` (`docker compose up -d mongo`). To run without Redis and token encryption, set `RATE_LIMIT_DISABLED=1` and `TOKEN_ENC_DISABLED=1`.
 3. Run the bot:
    ```bash
    uv run bot.py
@@ -153,37 +195,30 @@ The reasoning/thinking models are nondeterministic, so use `EVAL_RUNS=3+` before
 
 ## Rate Limiting
 
-The bot implements a Redis-based sliding window rate limiting system to protect your OpenAI API key from abuse:
+Per-user quotas protect the LLM provider bill. The defaults are 10 workouts per hour, 50 per day and 200 per month, set with `RATE_LIMIT_*`.
 
-- **Redis Sliding Window**: Uses sorted sets (ZSET) with timestamps for O(log N) performance
-- **Graceful Degradation**: Falls back to in-memory rate limiting if Redis is unavailable
-- **Local Dev Mode**: Rate limiting is disabled when `REDIS_URL` is not set
-- **Configurable Limits**: Set via environment variables (hourly/daily/monthly)
-- **User Commands**:
-  - `/stats` - Check current usage statistics
-  - `/language` - Switch the bot's language (Русский / English)
-  - Users receive clear error messages with time-to-retry when limits are exceeded
+- **Sliding window**: one Redis sorted set per user, checked and incremented atomically.
+- **Fails closed**: if Redis is unreachable, requests are refused. Set `RATE_LIMIT_FAIL_OPEN=1` to let them through instead.
+- **No silent bypass**: without `REDIS_URL` the bot doesn't start, unless `RATE_LIMIT_DISABLED=1` is set.
+- **Refunds**: a request that fails on our side before the LLM is billed doesn't count.
+- **What counts**: workouts sent as text, in Telegram or through MCP. JSON workouts from agents don't, because they make no LLM call.
 
-### Architecture
-
-- **Production**: Redis ZSET with automatic cleanup and 31-day expiry
-- **Fallback**: In-memory list of timestamps (survives Redis failures)
-- **Local Dev**: Rate limiting completely disabled for development convenience
+Users check their quota with `/stats`, and a refused request says how long to wait.
 
 ## Workout Logging
 
-All workout generation requests are logged to MongoDB:
+Workout requests are logged to MongoDB and deleted after `WORKOUT_LOG_RETENTION_DAYS`:
 
 - **Prompt Storage**: Original user input text
 - **Result Tracking**: Generated workout JSON and Garmin workout ID
 - **Performance Metrics**: Processing time in milliseconds
 - **Error Logging**: Full error details for failed requests
-- **User Analytics**: Query history and statistics per user
 
 ## Security Considerations
 
-- **Never store raw passwords** – credentials are only kept in memory and purged after authentication.
-- **API Key Protection** – rate limiting prevents abuse of OpenAI API quota.
+- **Passwords are never stored** – a Garmin password is only used to get a session token.
+- **Tokens are encrypted at rest** – Garmin tokens use AES-GCM with `TOKEN_ENC_KEY`. MCP keys and tokens are stored only as hashes.
+- **API Key Protection** – rate limiting bounds LLM spend per user.
 - **Environment variables** – do not commit your `.env` or service-account keys to version control. Use volume mounts or secret management in production.
 - **Non-root container user** – consider adding a non-root user in your Dockerfile for additional security.
 
