@@ -35,6 +35,7 @@ Try it live: [HeyGarminBot on Telegram](https://t.me/HeyGarminBot)
 ├── bot.py              # Telegram layer: handlers, single-flighting, user-facing copy
 ├── workout_service.py  # Core use case: quota → parse → upload → refresh, typed outcomes
 ├── workout_ai/         # Workout parser: providers, config, and the LLM concurrency gate
+├── workout_input.py    # Workout JSON that MCP agents write themselves (strict schema)
 ├── garmin.py           # Garmin Connect API integration
 ├── garmin_convert.py   # Workout JSON to Garmin format converter
 ├── rate_limiter.py     # Redis-based rate limiting with fallback

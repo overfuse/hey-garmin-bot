@@ -100,6 +100,10 @@ Sources: [Grok Bot MCP](https://docs.grok.com/grok-bot/mcp),
 
 ## Tools
 
+Agents learn the JSON format from the tool list itself: MCP sends each tool's
+description and JSON Schema (with examples) to every client, so there is no
+separate API doc or skill to keep in sync.
+
 | Tool | Backed by | Annotations | Notes |
 |---|---|---|---|
 | `create_workout(plan_text)` | `workout_service.process_workout` | `readOnlyHint: false` | Maps `Success` to `{workout_id, url: garmin.workout_url(id)}` and `Failure` to an `isError` result with the `FailureCode` value plus a short explanation Grok can act on (e.g. `auth_expired` → "re-login in @HeyGarminBot"; `rate_limited` → window + retry-after). |
@@ -108,7 +112,8 @@ Sources: [Grok Bot MCP](https://docs.grok.com/grok-bot/mcp),
 | `get_history(limit=10)` | `workout_log.get_user_workout_history` | read-only | Prompt, workout ID, error, timestamp. |
 | `get_prefs()` | `prefs.resolve(user["prefs"])` | read-only | |
 | `set_prefs(**partial)` | `prefs.is_valid` + `user.set_prefs` | `readOnlyHint: false` | **Merge** over stored prefs, exactly like `PUT /api/prefs`. Never require, rename or repurpose a key (see CLAUDE.md, Mini App compatibility). |
-| *(later, optional)* `upload_workout_json(workout)` | `prefs.apply` → `garmin.upload_parsed_workout` | `readOnlyHint: false` | Grok writes the JSON itself against `workout_schema.json`, so there's no LLM call on our side. Cheaper, but skips the prompt quality the evals protect. Only add it if costs push for it, and still consume quota. |
+| `create_workout_from_json(workout)` | `workout_service.upload_structured` | `readOnlyHint: false` | The client model writes the JSON itself, so there's no LLM call on our side. Schema and field docs: `workout_input.py` (strict: unknown keys are errors). Prefs, conversion and logging as for text. Consumes quota, to bound uploads by a looping agent; invalid JSON is rejected before quota. |
+| `preview_workout_from_json(workout)` | `workout_service.preview_structured` | read-only | The same JSON with the user's prefs applied. No LLM, no upload, **no quota**. |
 
 `process_workout` hooks:
 - `on_accepted` and `notify(Progress.SESSION_REFRESHED)` → MCP progress

@@ -11,9 +11,13 @@ Users get a key from the bot's /mcp command (mcp_keys.py: hashed, one per
 user, in Mongo). MCP_DEV_KEYS="key1:telegram_id,..." adds static keys checked
 first, for local runs without issuing a key.
 
-Uploads are OFF unless MCP_ALLOW_UPLOAD=1: create_workout refuses and
-preview_workout (parse only) is the tool to try. A preview still makes a
-billable LLM call, so it consumes quota like a real request.
+Two ways in: free text (preview_workout / create_workout, parsed by our LLM) and
+JSON the client model structured itself (*_from_json, no LLM; the schema is
+workout_input.py).
+
+Uploads are OFF unless MCP_ALLOW_UPLOAD=1: the create tools refuse and the
+previews are the tools to try. A text preview still makes a billable LLM call,
+so it consumes quota like a real request; a JSON preview is free.
 
 Run locally (needs Mongo: docker compose up -d mongo):
     RATE_LIMIT_DISABLED=1 MCP_DEV_KEYS=devkey:42 uv run python mcp_server.py
@@ -48,6 +52,7 @@ import user  # noqa: E402
 import workout_service  # noqa: E402
 from garmin import workout_url  # noqa: E402
 from rate_limiter import RateLimiterUnavailable  # noqa: E402
+from workout_input import WorkoutInput  # noqa: E402
 from workout_service import Failure, FailureCode  # noqa: E402
 
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
@@ -167,10 +172,13 @@ def _failure_message(f: Failure) -> str:
 mcp = MCPServer(
     name="hey-garmin",
     instructions=(
-        "Turns free-text running workouts (e.g. '10' WU, 6x400 @ 3:50 r90s, CD') into "
-        "structured Garmin Connect workouts for the signed-in user. Pass the user's plan "
-        "text as written; don't pre-structure it. Each preview or upload counts against "
-        "the user's quota."
+        "Creates running workouts in the signed-in user's Garmin Connect account. Two ways: "
+        "if you can work out the structure yourself, send JSON with create_workout_from_json "
+        "(preview_workout_from_json checks it for free). Otherwise pass the user's plan text "
+        "as written (e.g. '10' WU, 6x400 @ 3:50 r90s, CD') to create_workout, which parses "
+        "it. Use one or the other for a workout, not both. Everything except "
+        "preview_workout_from_json and the read-only account tools counts against the "
+        "user's quota."
     ),
     token_verifier=KeyVerifier(_parse_dev_keys(os.getenv("MCP_DEV_KEYS", ""))),
     auth=AuthSettings(
@@ -273,15 +281,42 @@ async def preview_workout(plan_text: str) -> Preview:
 async def create_workout(plan_text: str) -> Created:
     """Turn a free-text workout plan into a Garmin Connect workout in the user's account
     and return its link. Pass the plan as the user wrote it. Counts against quota."""
+    return await _create(workout_service.process_workout, plan_text, preview_tool="preview_workout")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+async def preview_workout_from_json(workout: WorkoutInput) -> Preview:
+    """Check a workout you structured yourself and return exactly what would be uploaded,
+    without uploading it. Free: no AI call, no quota. The user's settings are applied, so
+    the warm-up and cool-down can differ from what you sent (by default they end on the
+    lap button, without distance, time or pace)."""
+    data = await _load_user(current_user_id())
+    return {"workout": workout_service.preview_structured(data or {}, workout.to_workout()), "uploaded": False}
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
+async def create_workout_from_json(workout: WorkoutInput) -> Created:
+    """Create a Garmin Connect workout in the user's account from JSON you structured
+    yourself, and return its link. Units are metres, seconds and min:sec per km.
+    Invalid JSON returns an error naming the field: fix it and call again, nothing was
+    created or counted. A successful call creates a new workout every time. Counts
+    against quota."""
+    return await _create(
+        workout_service.upload_structured, workout.to_workout(), preview_tool="preview_workout_from_json"
+    )
+
+
+async def _create(run, payload: str | dict, preview_tool: str) -> Created:
+    """What both create tools share; `run` is the workout_service entry point for `payload`."""
     uid = current_user_id()
     if not ALLOW_UPLOAD:
-        raise ToolError("Uploads are disabled on this server (MCP_ALLOW_UPLOAD); use preview_workout.")
+        raise ToolError(f"Uploads are disabled on this server (MCP_ALLOW_UPLOAD); use {preview_tool}.")
     data = await _load_user(uid)
     if not data or not user.has_garmin_auth(data):
         raise ToolError("Garmin isn't linked for this user: log in once in @HeyGarminBot (/start).")
     _claim(uid)
     try:
-        outcome = await workout_service.process_workout(uid, data, plan_text)
+        outcome = await run(uid, data, payload)
     finally:
         _inflight.discard(uid)
     if isinstance(outcome, Failure):

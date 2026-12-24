@@ -7,6 +7,7 @@ Two layers, neither needing Telegram, Mongo, Redis, an LLM or Garmin:
 """
 
 import contextlib
+import json
 
 import httpx2
 import pytest
@@ -15,8 +16,12 @@ from mcp.client.streamable_http import streamable_http_client
 
 import mcp_server
 import workout_service
+from garmin_convert import convert
 from prefs import DEFAULTS
 from rate_limiter import RateLimitExceeded
+from validate_garmin import validate_garmin_workout
+from workout_ai.models import Workout
+from workout_input import EXAMPLES, WorkoutInput
 from workout_service import Failure, FailureCode, Success
 
 UID = 42
@@ -60,7 +65,8 @@ def _text(result) -> str:
 async def test_lists_tools_with_read_only_hints():
     async with Client(mcp_server.mcp) as c:
         tools = {t.name: t for t in (await c.list_tools()).tools}
-    assert set(tools) == {"whoami", "get_usage", "preview_workout", "create_workout"}
+    assert set(tools) == {"whoami", "get_usage", "preview_workout", "create_workout",
+                          "preview_workout_from_json", "create_workout_from_json"}
     assert tools["whoami"].annotations.read_only_hint is True
     assert tools["create_workout"].annotations.read_only_hint is False
 
@@ -157,6 +163,130 @@ async def test_preview_refunds_when_nothing_was_billed(env, monkeypatch):
     assert r.is_error and "llm_busy:" in _text(r)
     assert (state["consumed"], state["refunded"]) == (1, 1)
     assert UID not in mcp_server._inflight  # lock released on the error path
+
+
+# --- JSON tools: the client model structures the workout, no LLM --------------
+
+JSON_WORKOUT = {
+    "name": "6x400",
+    "warmup": {"distance": 2000, "pace": "5:30"},
+    "intervals": [
+        {
+            "type": "repeat",
+            "repeat": 6,
+            "steps": [{"type": "run", "distance": 400, "pace": "3:50"}, {"type": "rest", "rest": 90}],
+        }
+    ],
+}
+
+
+@pytest.fixture
+def garmin(env, monkeypatch):
+    """Records uploads; any LLM call fails the test."""
+    _, state = env
+    state["uploads"] = []
+
+    async def no_llm(text):
+        raise AssertionError("the JSON tools must not call the LLM")
+
+    async def fake_token(data):
+        return "plain-token"
+
+    async def fake_upload(token, workout):
+        state["uploads"].append(workout)
+        return "777", None
+
+    monkeypatch.setattr(workout_service, "parse_plan", no_llm)
+    monkeypatch.setattr(workout_service, "get_garmin_token", fake_token)
+    monkeypatch.setattr(workout_service, "upload_parsed_workout", fake_upload)
+    return state
+
+
+async def _call(tool, workout):
+    async with Client(mcp_server.mcp) as c:
+        return await c.call_tool(tool, {"workout": workout})
+
+
+@pytest.mark.asyncio
+async def test_json_preview_is_free_and_matches_what_create_uploads(garmin):
+    p = await _call("preview_workout_from_json", JSON_WORKOUT)
+    assert not p.is_error, _text(p)
+    previewed = p.structured_content["workout"]
+    assert previewed["warmup"] == {}  # default prefs: lap press, no pace
+    assert previewed["intervals"][0]["steps"][0]["pace"] == "03:50"
+    assert (garmin["consumed"], garmin["uploads"], garmin["logs"]) == (0, [], [])
+
+    # A preview's output is itself valid input.
+    r = await _call("create_workout_from_json", previewed)
+    assert not r.is_error, _text(r)
+    assert r.structured_content["workout_id"] == "777"
+    assert garmin["uploads"] == [previewed]
+    assert garmin["consumed"] == 1
+    assert [(e["workout_json"], e["garmin_workout_id"]) for e in garmin["logs"]] == [(previewed, "777")]
+    assert UID not in mcp_server._inflight
+
+
+@pytest.mark.asyncio
+async def test_json_create_accepts_the_workout_as_a_json_string(garmin):
+    r = await _call("create_workout_from_json", json.dumps(JSON_WORKOUT))
+    assert not r.is_error, _text(r)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "step, says",
+    [
+        ({"type": "run", "distance": 400, "pase": "3:50"}, "pase"),
+        ({"type": "run", "distance": 400, "duration": 90}, "exactly one of distance"),
+        ({"type": "run", "pace": "3:50"}, "exactly one of distance"),
+        ({"type": "run", "distance": 400, "pace": "3:50/km"}, "pace"),
+        ({"type": "run", "distance": 400, "pace": "0:30"}, "outside"),
+        ({"type": "sprint", "distance": 400}, "'recovery'"),
+        ({"type": "repeat", "repeat": 3, "steps": []}, "at least 1 item"),
+        ({"type": "repeat", "repeat": 3, "steps": [{"type": "repeat", "repeat": 2, "steps": []}]}, "'repeat'"),
+    ],
+)
+async def test_json_errors_name_the_problem_and_cost_nothing(garmin, step, says):
+    r = await _call("create_workout_from_json", {"name": "x", "intervals": [step]})
+    assert r.is_error
+    assert "intervals.0" in _text(r) and says in _text(r)
+    assert (garmin["consumed"], garmin["uploads"]) == (0, [])
+
+
+@pytest.mark.asyncio
+async def test_json_create_is_rate_limited(garmin, monkeypatch):
+    async def over(uid):
+        raise RateLimitExceeded("hourly", 10, 60)
+
+    monkeypatch.setattr(workout_service, "consume", over)
+    r = await _call("create_workout_from_json", JSON_WORKOUT)
+    assert r.is_error and "rate_limited:" in _text(r)
+    assert garmin["uploads"] == []
+
+
+@pytest.mark.asyncio
+async def test_json_create_refuses_when_uploads_disabled(garmin, monkeypatch):
+    monkeypatch.setattr(mcp_server, "ALLOW_UPLOAD", False)
+    r = await _call("create_workout_from_json", JSON_WORKOUT)
+    assert r.is_error and "preview_workout_from_json" in _text(r)
+
+
+@pytest.mark.parametrize("example", EXAMPLES)
+def test_json_examples_are_valid_and_convert(example):
+    workout = WorkoutInput.model_validate(example).to_workout()
+    # Downstream only knows the parser's schema: the agent's must stay inside it.
+    assert Workout.model_validate(workout).model_dump(exclude_none=True) == workout
+    errors, _ = validate_garmin_workout(convert(workout), wu_cd_lap_press=False)
+    assert errors == []
+
+
+@pytest.mark.asyncio
+async def test_json_schema_documents_units_and_avoids_one_of():
+    async with Client(mcp_server.mcp) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+    schema = json.dumps(tools["create_workout_from_json"].input_schema)
+    assert "per KILOMETRE" in schema and "Whole metres" in schema and "examples" in schema
+    assert "oneOf" not in schema and "discriminator" not in schema
 
 
 # --- HTTP auth: the real Streamable HTTP app, in-process ---------------------
