@@ -1,8 +1,9 @@
 # MCP server for Grok Bot
 
-Researched 2026-12-11. Status: **phase 0 prototype built** (`mcp_server.py`,
-`tests/test_mcp_server.py`), verified locally with Claude Code as the client.
-Phase 1 (per-user keys in Mongo, Redis lock, `/mcp` command) is next.
+Researched 2026-12-11. Status (2026-12-24): **live on Railway** with per-user
+keys from the bot's `/mcp` command, verified with Claude Code as the client.
+Left in phase 1: the shared Redis lock, `get_history`, `get_prefs`/`set_prefs`.
+OAuth (phase 3) is not started.
 
 ## Build plan
 
@@ -10,13 +11,14 @@ Phase 1 (per-user keys in Mongo, Redis lock, `/mcp` command) is next.
 |---|---|---|
 | 0 — prototype | `mcp_server.py`: Streamable HTTP, bearer **dev keys from env** (`MCP_DEV_KEYS`), tools `whoami` / `get_usage` / `preview_workout` / `create_workout` (refused unless `MCP_ALLOW_UPLOAD=1`), in-process single-flight; in-memory + ASGI tests; Claude Code connected | ✅ 2026-12-11 |
 | 1 — real users | ✅ per-user keys: `/mcp` (issue/replace), `/mcp revoke`, revoked on `/logout`; SHA-256 in their own `mcp_keys` collection (`mcp_keys.py`); `KeyVerifier` checks dev keys then Mongo; `scripts/mcp_issue_key.py`. **Still to do:** Redis single-flight lock shared with `bot.py`; `get_history`, `get_prefs`/`set_prefs`; `source: "mcp"` in workout logs | keys ✅ 2026-12-24 |
-| 2 — deploy | Railway service (code ready: `PORT`, `/healthz`, Host allow-list), public HTTPS route, `MCP_PUBLIC_URL`, Inspector smoke test against prod, Grok Bot custom connector | |
-| 3 — OAuth | authorization server + Telegram Login Widget; swap `DevKeyVerifier` for an OAuth `TokenVerifier` | when needed |
+| 2 — deploy | Railway service (code ready: `PORT`, `/healthz`, Host allow-list), public HTTPS route, `MCP_PUBLIC_URL`, smoke test against prod, Grok Bot custom connector | live, tested with Claude Code ✅ 2026-12-24; Grok Bot connector not tried |
+| 3 — OAuth | authorization server + Telegram Login Widget; swap `KeyVerifier` for an OAuth `TokenVerifier` | when needed |
 
 ## Running the prototype locally
 
 ```bash
-# Preview needs no Docker; whoami/create_workout need Mongo (docker compose up -d mongo redis).
+# Mongo is required: startup creates the mcp_keys indexes (docker compose up -d mongo).
+# Redis isn't, with RATE_LIMIT_DISABLED=1.
 RATE_LIMIT_DISABLED=1 MCP_DEV_KEYS="$KEY:<telegram_id>" uv run python mcp_server.py
 claude mcp add --transport http --scope local hey-garmin-local http://127.0.0.1:8000/mcp \
   --header "Authorization: Bearer $KEY"
@@ -44,8 +46,8 @@ Then, in a new Claude Code session: "preview this workout: 10' WU, 6x400 @ 3:50 
   manager, not an async fixture), or anyio raises "exit cancel scope in a
   different task".
 - One unexplained `parse_timeout` on the very first live `preview_workout`
-  (the next three succeeded in ~3s). Both parse error branches now log
-  `[mcp parse]`; watch for it in phase 1.
+  (the next three succeeded in ~3s). Failed previews are
+  now in `workout_logs` (`preview: true`), like failed uploads.
 
 
 Goal: let Grok Bot (xAI's agent app) and grok.com connectors turn free-text
@@ -59,7 +61,8 @@ remote MCP server.
 `workout_service.process_workout()` already holds the whole use case (quota →
 Jev gate → parse → prefs.apply → decrypt token → upload with one refresh
 retry → log). It never sees a Telegram `Message` and returns a typed
-`Outcome`. An MCP server is a second front-end beside `bot.py` and reuses it
+`Outcome`. `workout_service.preview_workout()` is the same path up to the
+upload, so previews are gated, charged, refunded and logged by the same rules. An MCP server is a second front-end beside `bot.py` and reuses it
 unchanged.
 
 **Garmin login stays in Telegram.** No Garmin password ever passes through MCP.
@@ -100,6 +103,7 @@ Sources: [Grok Bot MCP](https://docs.grok.com/grok-bot/mcp),
 | Tool | Backed by | Annotations | Notes |
 |---|---|---|---|
 | `create_workout(plan_text)` | `workout_service.process_workout` | `readOnlyHint: false` | Maps `Success` to `{workout_id, url: garmin.workout_url(id)}` and `Failure` to an `isError` result with the `FailureCode` value plus a short explanation Grok can act on (e.g. `auth_expired` → "re-login in @HeyGarminBot"; `rate_limited` → window + retry-after). |
+| `preview_workout(plan_text)` | `workout_service.preview_workout` | read-only | Returns the workout JSON that would be uploaded. Consumes quota (the LLM call is billed); text that isn't a workout is rejected and refunded. |
 | `get_usage()` | `rate_limiter.get_user_stats` | read-only | Same data as `/stats`. |
 | `get_history(limit=10)` | `workout_log.get_user_workout_history` | read-only | Prompt, workout ID, error, timestamp. |
 | `get_prefs()` | `prefs.resolve(user["prefs"])` | read-only | |
@@ -117,18 +121,24 @@ Sources: [Grok Bot MCP](https://docs.grok.com/grok-bot/mcp),
 - **Quota** is keyed by `telegram_id`, so Telegram + MCP share one budget.
   The refund rules (refund only if nothing was billed and the failure was
   ours) apply as-is.
-- **Logging:** `log_workout_request` records MCP requests too. Consider a
-  `source: "mcp"` field (additive, optional) to split stats.
+- **Logging:** `log_workout_request` records MCP requests too, previews with
+  `preview: true`. Consider a `source: "mcp"` field (additive, optional) to
+  split stats.
 
 ### What has to change
 
 - **Single-flight.** `bot.py` keeps one in-flight workout per user in the
-  in-process `_active_notice` dict. An MCP server in another process can't
-  see it, so a user could run one workout in Telegram and one through Grok at
-  the same time, and both may refresh/persist the Garmin token
-  concurrently. Fix: a Redis lock (`SET inflight:{uid} NX EX 120`) in a shared
-  helper, used by both front-ends. A busy user gets an immediate "already
-  processing" error.
+  in-process `_active_notice` dict, and the MCP server has its own `_inflight`
+  set. Neither sees the other, so a user can run one workout in Telegram and
+  one through MCP at the same time. Planned: a Redis lock
+  (`SET inflight:{uid} NX EX 120`) in a shared helper, used by both front-ends,
+  with an immediate "already processing" error for a busy user.
+
+  Not a blocker for uploads. Quota is consumed atomically in Redis, and
+  `user.update_garmin_token` writes only the token, and only if the one it
+  replaces is still stored. So the first of two concurrent refreshes wins, and
+  a `/logout`, new login or settings change mid-upload is kept. The lock alone
+  would not give that, since those don't take it.
 
 ---
 
@@ -137,21 +147,21 @@ Sources: [Grok Bot MCP](https://docs.grok.com/grok-bot/mcp),
 Everything must resolve to a `telegram_id`: the Garmin token is
 AES-GCM-encrypted with AAD bound to it (`token_crypto._aad`).
 
-### Phase 1 — per-user API key (recommended start)
+### Phase 1 — per-user API key (done)
 
-- `/mcp` command (or a Mini App button) generates `hgb_<32 random bytes, urlsafe>`,
-  shows it once, and stores `mcp_key_hash = sha256(key)` and
-  `mcp_key_created_at` on the user doc. Index `mcp_key_hash` (unique, sparse).
-  Re-running rotates the key; `/logout` deletes it.
+- `/mcp` generates `hgb_<48 hex chars>` (192 random bits), shows it once, and
+  stores its SHA-256 as `key_hash` with `created_at` in the **`mcp_keys`**
+  collection (`mcp_keys.py`), one document per `telegram_id`; `key_hash` and
+  `telegram_id` are uniquely indexed. Re-running replaces the key; `/mcp revoke`
+  and `/logout` delete it. Its own collection, not the user doc, because
+  `save_user` replaces that whole document.
 - The user adds a custom connector in Grok Bot: the URL plus the header
   `Authorization: Bearer hgb_…`.
-- The server checks the header in a middleware (constant-time compare,
-  lookup by hash). Unknown key → 401. User without `garmin_auth*` → a tool
+- `KeyVerifier` checks `MCP_DEV_KEYS` first (constant-time compare), then looks
+  the hash up in Mongo. Unknown key → 401. User without `garmin_auth*` → a tool
   error telling them to log in through the bot.
-- New fields are additive and optional, so the Mini App compatibility rule
-  holds.
 
-### Phase 2 — OAuth 2.1 (when one-click Connect or grok.com support is needed)
+### Phase 3 — OAuth 2.1 (when one-click Connect or grok.com support is needed)
 
 - The MCP server becomes an OAuth **resource server**. The Python SDK's
   FastMCP verifies tokens through a `TokenVerifier` and serves the
@@ -184,8 +194,9 @@ same repo and image, with a different start command.
 
 **Service setup (dashboard)**
 1. Project → *New* → *GitHub repo* → this repo. Name it `mcp`.
-2. *Settings → Source → Branch*: `mcp` while it's a prototype, so the bot
-   service keeps deploying `main` untouched. Switch to `main` after merging.
+2. *Settings → Source → Branch*: `mcp`. Since 2026-12-24 the **bot** service
+   deploys from `mcp` too, so every push there updates the live bot. Switch
+   both to `main` after merging.
 3. *Settings → Deploy → Custom Start Command*: `python mcp_server.py`. The
    Dockerfile is reused as-is; `mcp` is already in `uv.lock`.
 4. *Healthcheck path*: `/healthz` (needs the code change below).
@@ -211,7 +222,7 @@ today.
 | `MCP_HOST` | `0.0.0.0`. The code defaults to `127.0.0.1`, which isn't reachable from Railway's edge. |
 | `PORT` | Railway injects it; the code must read it (see below). |
 | `MCP_PUBLIC_URL` | `https://${{RAILWAY_PUBLIC_DOMAIN}}` |
-| `MCP_DEV_KEYS` | leave unset in prod: users get keys from `/mcp`. Only for local runs without Mongo. |
+| `MCP_DEV_KEYS` | leave unset in prod: users get keys from `/mcp`. Only for local runs. |
 | `MCP_ALLOW_UPLOAD` | unset at first (preview only); `1` once previews look right. |
 
 Telegram variables (`TELEGRAM_*`, `WEBAPP_URL`) aren't needed.
@@ -318,9 +329,8 @@ npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8000/mcp \
 
 (Check the `--header` flag name against the installed Inspector version;
 see the [Inspector CLI docs](https://modelcontextprotocol.io/docs/tools/inspector/cli).)
-Running with a `MCP_DRY_RUN=1` env flag, which parses but skips the Garmin
-upload and returns the workout JSON, lets you try `create_workout` without
-filling a real Garmin calendar. The parse still bills the LLM.
+`preview_workout` parses without touching Garmin; the parse still bills the
+LLM. `create_workout` always uploads for real and needs `MCP_ALLOW_UPLOAD=1`.
 
 ### 3. A real LLM client locally: Claude Code (no public URL needed)
 
@@ -346,7 +356,8 @@ connector in Grok Bot.
 
 ## Work items
 
-1. Shared Redis single-flight lock; switch `bot.py` to it.
+1. Shared Redis single-flight lock; switch `bot.py` to it. (Token writes are
+   already safe without it, see "What has to change".)
 2. ✅ (partly) `mcp_server.py`: MCPServer app, bearer auth, four of the tools, FailureCode
    → tool-error mapping, uploads gated by `MCP_ALLOW_UPLOAD`.
 3. ✅ Key storage in `mcp_keys.py` (own collection); `scripts/mcp_issue_key.py`;
@@ -362,6 +373,6 @@ connector in Grok Bot.
 ## Open questions
 
 - Does grok.com (not Grok Bot) accept static headers, or only OAuth? This
-  decides whether phase 2 is needed for grok.com users.
+  decides whether phase 3 is needed for grok.com users.
 - Should MCP calls share the Telegram quota or get their own window? The
   default here is to share.
