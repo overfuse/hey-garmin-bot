@@ -29,7 +29,7 @@ import prefs
 from audit import log_auth_event
 from garmin import GarminAuthExpired, refresh_token_async, upload_parsed_workout
 from rate_limiter import RateLimiterUnavailable, RateLimitExceeded, consume, refund
-from user import get_garmin_token, save_user
+from user import get_garmin_token, update_garmin_token
 from workout_ai import (
     LLMBusy,
     LLMQuotaExhausted,
@@ -59,6 +59,11 @@ class FailureCode(Enum):
 class Success:
     workout_id: str
     processing_ms: float
+
+
+@dataclass
+class Parsed:
+    workout: dict  # the user's prefs already applied
 
 
 @dataclass
@@ -96,19 +101,19 @@ async def _noop_accepted() -> None:
     return None
 
 
-async def process_workout(
+async def _admit_and_parse(
     user_id: int,
     user_data: dict,
     plan_text: str,
-    notify: Notify = _noop_notify,
     on_accepted: OnAccepted = _noop_accepted,
-) -> Outcome:
-    """Run one workout request end to end. Never raises on expected failures.
+    preview: bool = False,
+) -> Parsed | Failure:
+    """Quota → not-a-workout gate → LLM parse → prefs. Shared by upload and preview,
+    so both charge, refund and log failures by the same rules."""
 
-    May mutate and persist `user_data` (refreshed Garmin token). The caller is
-    responsible for per-user single-flighting; this function assumes it is the
-    only in-flight request for `user_id`.
-    """
+    async def log(error: str) -> None:
+        await log_workout_request(user_id=user_id, prompt=plan_text, error=error, preview=preview)
+
     # Consume quota BEFORE the billable work. We are limiting attempts, not
     # successes — an LLM call that later fails at Garmin still costs money.
     # The receipt lets us hand the quota back if the attempt was our fault.
@@ -129,13 +134,10 @@ async def process_workout(
         p = await workout_probability(plan_text)
         if p is not None and p < JEV_REJECT_BELOW:
             await refund(user_id, receipt)
-            await log_workout_request(
-                user_id=user_id, prompt=plan_text, error=f"not a workout (jev p={p:.2f})"
-            )
+            await log(error=f"not a workout (jev p={p:.2f})")
             return Failure(FailureCode.NOT_A_WORKOUT)
 
     await on_accepted()
-    start = time.monotonic()
 
     try:
         # Parse once. The refresh retry below reuses this result rather than
@@ -146,7 +148,7 @@ async def process_workout(
         # so the rate of shedding is visible; it's the signal to raise
         # LLM_CONCURRENCY (or that the provider is degraded).
         await refund(user_id, receipt)
-        await log_workout_request(user_id=user_id, prompt=plan_text, error="LLM busy")
+        await log(error="LLM busy")
         return Failure(FailureCode.LLM_BUSY)
     except WorkoutAIConfigError as e:
         # Our misconfiguration (unknown provider, missing API key), raised
@@ -154,7 +156,7 @@ async def process_workout(
         # blaming the user's input for our env var would be a lie.
         await refund(user_id, receipt)
         print(f"[config] user={user_id} err={e}", flush=True)
-        await log_workout_request(user_id=user_id, prompt=plan_text, error=f"config: {e}")
+        await log(error=f"config: {e}")
         return Failure(FailureCode.CONFIG_ERROR)
     except LLMQuotaExhausted as e:
         # The provider account ran dry. The request was bounced unbilled, and
@@ -162,23 +164,73 @@ async def process_workout(
         # loudly: every request will fail this way until the balance is topped up.
         await refund(user_id, receipt)
         print(f"[quota] user={user_id} provider credits exhausted: {e}", flush=True)
-        await log_workout_request(user_id=user_id, prompt=plan_text, error=f"provider quota: {e}")
+        await log(error=f"provider quota: {e}")
         return Failure(FailureCode.PROVIDER_QUOTA)
     except asyncio.TimeoutError:
-        await log_workout_request(user_id=user_id, prompt=plan_text, error="LLM timeout")
+        await log(error="LLM timeout")
         return Failure(FailureCode.PARSE_TIMEOUT)
     except Exception as e:
         print(f"[parse] user={user_id} err={type(e).__name__}: {e}", flush=True)
-        await log_workout_request(
-            user_id=user_id, prompt=plan_text, error=f"{type(e).__name__}: {e}"
-        )
+        await log(error=f"{type(e).__name__}: {e}")
         return Failure(FailureCode.PARSE_FAILED)
 
     # Enforce the user's structure preferences on the parsed workout. Done
     # here — after the LLM, before upload and logging — so the logged
     # workout_json is exactly what went to Garmin. Pure dict surgery, cannot
     # fail, costs nothing when the prefs change nothing.
-    workout_json = prefs.apply(workout_json, user_prefs)
+    return Parsed(prefs.apply(workout_json, user_prefs))
+
+
+async def preview_workout(user_id: int, user_data: dict, plan_text: str) -> Parsed | Failure:
+    """The workout process_workout would upload, without uploading it.
+
+    Costs quota like a real request: the LLM call is just as billable. The
+    caller is responsible for per-user single-flighting.
+    """
+    start = time.monotonic()
+    parsed = await _admit_and_parse(user_id, user_data, plan_text, preview=True)
+    if isinstance(parsed, Parsed):
+        await log_workout_request(
+            user_id=user_id,
+            prompt=plan_text,
+            workout_json=parsed.workout,
+            processing_time_ms=(time.monotonic() - start) * 1000,
+            preview=True,
+        )
+    return parsed
+
+
+async def _persist_refreshed_token(user_id: int, user_data: dict, token: str, how: str) -> None:
+    """Keep a refreshed token, unless the user logged out or in again meanwhile."""
+    if not await update_garmin_token(user_data, token):
+        how += ", not stored: login changed"
+    await log_auth_event(user_id, "token_refresh", detail=how)
+
+
+async def process_workout(
+    user_id: int,
+    user_data: dict,
+    plan_text: str,
+    notify: Notify = _noop_notify,
+    on_accepted: OnAccepted = _noop_accepted,
+) -> Outcome:
+    """Run one workout request end to end. Never raises on expected failures.
+
+    May mutate and persist `user_data` (refreshed Garmin token). The caller is
+    responsible for per-user single-flighting; this function assumes it is the
+    only in-flight request for `user_id`.
+    """
+    start = 0.0
+
+    async def accepted() -> None:
+        nonlocal start
+        await on_accepted()
+        start = time.monotonic()  # excludes the gate and the notice, as shown to the user
+
+    parsed = await _admit_and_parse(user_id, user_data, plan_text, accepted)
+    if isinstance(parsed, Failure):
+        return parsed
+    workout_json = parsed.workout
 
     try:
         token = await get_garmin_token(user_data)
@@ -207,9 +259,7 @@ async def process_workout(
             except Exception as e:
                 await log_auth_event(user_id, "token_refresh", outcome="fail", detail=type(e).__name__)
                 raise GarminAuthExpired(f"refresh failed: {e}") from e
-            user_data["garmin_auth"] = new_token
-            await save_user(user_id, user_data)
-            await log_auth_event(user_id, "token_refresh", detail="reactive-401")
+            await _persist_refreshed_token(user_id, user_data, new_token, "reactive-401")
             await notify(Progress.SESSION_REFRESHED)
             workout_id, refreshed = await upload_parsed_workout(new_token, workout_json)
     except GarminAuthExpired:
@@ -230,9 +280,7 @@ async def process_workout(
     if refreshed:
         # garth refreshed OAuth2 inside the upload. Persist it or every
         # subsequent upload re-pays this refresh round-trip forever.
-        user_data["garmin_auth"] = refreshed
-        await save_user(user_id, user_data)
-        await log_auth_event(user_id, "token_refresh", detail="garth-internal")
+        await _persist_refreshed_token(user_id, user_data, refreshed, "garth-internal")
 
     processing_ms = (time.monotonic() - start) * 1000
     await log_workout_request(

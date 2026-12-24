@@ -6,16 +6,16 @@ this module only maps MCP calls in and typed Outcomes out. Garmin login stays
 in Telegram — no Garmin password ever passes through here.
 
 Auth is a bearer key that resolves to a telegram_id, plugged in through the
-SDK's TokenVerifier seam so phase 2 (OAuth) swaps the verifier, not the tools.
+SDK's TokenVerifier seam so OAuth (phase 3) swaps the verifier, not the tools.
 Users get a key from the bot's /mcp command (mcp_keys.py: hashed, one per
 user, in Mongo). MCP_DEV_KEYS="key1:telegram_id,..." adds static keys checked
-first, for local runs without Mongo.
+first, for local runs without issuing a key.
 
 Uploads are OFF unless MCP_ALLOW_UPLOAD=1: create_workout refuses and
 preview_workout (parse only) is the tool to try. A preview still makes a
 billable LLM call, so it consumes quota like a real request.
 
-Run locally (no Docker needed for preview; whoami/create need Mongo):
+Run locally (needs Mongo: docker compose up -d mongo):
     RATE_LIMIT_DISABLED=1 MCP_DEV_KEYS=devkey:42 uv run python mcp_server.py
 """
 
@@ -47,8 +47,7 @@ import token_crypto  # noqa: E402
 import user  # noqa: E402
 import workout_service  # noqa: E402
 from garmin import workout_url  # noqa: E402
-from rate_limiter import RateLimiterUnavailable, RateLimitExceeded  # noqa: E402
-from workout_ai import LLMBusy, LLMQuotaExhausted, WorkoutAIConfigError, parse_plan  # noqa: E402
+from rate_limiter import RateLimiterUnavailable  # noqa: E402
 from workout_service import Failure, FailureCode  # noqa: E402
 
 HOST = os.getenv("MCP_HOST", "127.0.0.1")
@@ -175,7 +174,7 @@ mcp = MCPServer(
     ),
     token_verifier=KeyVerifier(_parse_dev_keys(os.getenv("MCP_DEV_KEYS", ""))),
     auth=AuthSettings(
-        # No authorization server yet (phase 2); the field is required.
+        # No authorization server yet (phase 3); the field is required.
         issuer_url=PUBLIC_URL or f"http://{HOST}:{PORT}",
         resource_server_url=None,
     ),
@@ -259,41 +258,15 @@ async def preview_workout(plan_text: str) -> Preview:
     """Parse a workout plan into the structured workout that WOULD be uploaded, without
     uploading it. Use it to check the structure with the user first. Counts against quota."""
     uid = current_user_id()
+    data = await _load_user(uid)
     _claim(uid)
     try:
-        try:
-            receipt = await rate_limiter.consume(uid)
-        except RateLimitExceeded as e:
-            raise ToolError(f"rate_limited: {_FAILURE_HINT[FailureCode.RATE_LIMITED]} {e}") from e
-        except RateLimiterUnavailable as e:
-            raise ToolError(f"limiter_down: {_FAILURE_HINT[FailureCode.LIMITER_DOWN]}") from e
-        # Preview works without Mongo (defaults) so the protocol can be tried
-        # with no Docker; a stored user's prefs apply when Mongo answers.
-        try:
-            data = await asyncio.wait_for(user.get_user(uid), DB_TIMEOUT_S)
-        except Exception:
-            data = None
-        user_prefs = prefs.resolve((data or {}).get("prefs"))
-        try:
-            workout = await parse_plan(plan_text)
-        except (LLMBusy, WorkoutAIConfigError, LLMQuotaExhausted) as e:
-            # Raised before anything was billed: hand the quota back, as workout_service does.
-            await rate_limiter.refund(uid, receipt)
-            code = {
-                LLMBusy: FailureCode.LLM_BUSY,
-                WorkoutAIConfigError: FailureCode.CONFIG_ERROR,
-                LLMQuotaExhausted: FailureCode.PROVIDER_QUOTA,
-            }[type(e)]
-            raise ToolError(f"{code.value}: {_FAILURE_HINT[code]}") from e
-        except asyncio.TimeoutError as e:
-            print(f"[mcp parse] user={uid} timeout", flush=True)
-            raise ToolError(f"parse_timeout: {_FAILURE_HINT[FailureCode.PARSE_TIMEOUT]}") from e
-        except Exception as e:
-            print(f"[mcp parse] user={uid} err={type(e).__name__}: {e}", flush=True)
-            raise ToolError(f"parse_failed:{_FAILURE_HINT[FailureCode.PARSE_FAILED]}") from e
-        return {"workout": prefs.apply(workout, user_prefs), "uploaded": False}
+        outcome = await workout_service.preview_workout(uid, data or {}, plan_text)
     finally:
         _inflight.discard(uid)
+    if isinstance(outcome, Failure):
+        raise ToolError(_failure_message(outcome))
+    return {"workout": outcome.workout, "uploaded": False}
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))

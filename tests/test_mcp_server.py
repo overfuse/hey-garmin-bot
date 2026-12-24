@@ -27,7 +27,7 @@ WORKOUT = {"name": "6x400", "steps": []}
 def env(monkeypatch):
     """A signed-in, Garmin-linked user 42 with uploads enabled; quota unlimited."""
     store = {UID: {"telegram_id": UID, "garmin_auth": "tok", "prefs": {"add_warmup": True}}}
-    state = {"consumed": 0, "refunded": 0}
+    state = {"consumed": 0, "refunded": 0, "logs": []}
 
     async def fake_get_user(uid):
         return store.get(uid)
@@ -42,8 +42,13 @@ def env(monkeypatch):
     monkeypatch.setattr(mcp_server, "current_user_id", lambda: UID)
     monkeypatch.setattr(mcp_server, "ALLOW_UPLOAD", True)
     monkeypatch.setattr(mcp_server.user, "get_user", fake_get_user)
-    monkeypatch.setattr(mcp_server.rate_limiter, "consume", fake_consume)
-    monkeypatch.setattr(mcp_server.rate_limiter, "refund", fake_refund)
+    async def fake_log(**kwargs):
+        state["logs"].append(kwargs)
+
+    monkeypatch.setattr(workout_service, "JEV_ENABLED", False)
+    monkeypatch.setattr(workout_service, "consume", fake_consume)
+    monkeypatch.setattr(workout_service, "refund", fake_refund)
+    monkeypatch.setattr(workout_service, "log_workout_request", fake_log)
     return store, state
 
 
@@ -128,14 +133,15 @@ async def test_preview_applies_prefs_and_consumes_quota(env, monkeypatch):
         seen["prefs"] = user_prefs
         return workout | {"applied": True}
 
-    monkeypatch.setattr(mcp_server, "parse_plan", fake_parse)
-    monkeypatch.setattr(mcp_server.prefs, "apply", fake_apply)
+    monkeypatch.setattr(workout_service, "parse_plan", fake_parse)
+    monkeypatch.setattr(workout_service.prefs, "apply", fake_apply)
     async with Client(mcp_server.mcp) as c:
         r = await c.call_tool("preview_workout", {"plan_text": "6x400"})
     assert not r.is_error
     assert r.structured_content == {"workout": WORKOUT | {"applied": True}, "uploaded": False}
     assert seen["prefs"]["add_warmup"] is True
-    assert state == {"consumed": 1, "refunded": 0}
+    assert (state["consumed"], state["refunded"]) == (1, 0)
+    assert [(e["preview"], e["workout_json"]) for e in state["logs"]] == [(True, WORKOUT | {"applied": True})]
 
 
 @pytest.mark.asyncio
@@ -143,13 +149,13 @@ async def test_preview_refunds_when_nothing_was_billed(env, monkeypatch):
     _, state = env
 
     async def busy(text):
-        raise mcp_server.LLMBusy()
+        raise workout_service.LLMBusy()
 
-    monkeypatch.setattr(mcp_server, "parse_plan", busy)
+    monkeypatch.setattr(workout_service, "parse_plan", busy)
     async with Client(mcp_server.mcp) as c:
         r = await c.call_tool("preview_workout", {"plan_text": "6x400"})
     assert r.is_error and "llm_busy:" in _text(r)
-    assert state == {"consumed": 1, "refunded": 1}
+    assert (state["consumed"], state["refunded"]) == (1, 1)
     assert UID not in mcp_server._inflight  # lock released on the error path
 
 

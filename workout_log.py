@@ -18,10 +18,12 @@ async def log_workout_request(
     workout_json: Optional[dict] = None,
     garmin_workout_id: Optional[str] = None,
     error: Optional[str] = None,
-    processing_time_ms: Optional[float] = None
+    processing_time_ms: Optional[float] = None,
+    preview: bool = False,
 ) -> str:
     """
-    Log a workout generation request with its result.
+    Log a workout generation request with its result. `preview` marks requests
+    that only parsed the plan (MCP preview_workout) and never upload.
 
     Returns:
         The inserted document ID as string
@@ -37,6 +39,7 @@ async def log_workout_request(
         "garmin_workout_id": garmin_workout_id,
         "error": error,
         "processing_time_ms": processing_time_ms,
+        "preview": preview,
     }
 
     result = await workout_logs_col.insert_one(log_entry)

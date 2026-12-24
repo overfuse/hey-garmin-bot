@@ -26,6 +26,41 @@ async def save_user(uid: int, data: dict):
         data["garmin_auth"] = token
     await users_col.replace_one({"telegram_id": uid}, data, upsert=True)
 
+async def update_garmin_token(user_data: dict, token: str) -> bool:
+    """Store a refreshed Garmin token, only if the one it replaces is still stored.
+
+    `user_data` was loaded at the start of a request that takes seconds, so
+    save_user's whole-document replace would undo whatever happened since: a
+    /logout (bringing the account and its credential back), a settings change,
+    or a new login (putting the old account's token over the new one). This
+    writes the token fields alone, and matches on the token `user_data` holds.
+
+    On success `user_data` is updated to the stored state, so a second refresh
+    in the same request still matches. Returns False, writing nothing, when the
+    stored token has changed or the user is gone; the caller's in-memory token
+    still works for the request in hand.
+    """
+    uid = user_data["telegram_id"]
+    query = {"telegram_id": uid}
+    old_blob = user_data.get("garmin_auth_enc")
+    if old_blob is not None:
+        # The ciphertext is unique per write (random nonce), so it identifies it.
+        query["garmin_auth_enc.ct"] = old_blob["ct"]
+    else:
+        query["garmin_auth"] = user_data["garmin_auth"]
+
+    if token_crypto.enabled():
+        field, other, value = "garmin_auth_enc", "garmin_auth", token_crypto.encrypt_token(uid, token)
+    else:
+        field, other, value = "garmin_auth", "garmin_auth_enc", token
+    result = await users_col.update_one(query, {"$set": {field: value}, "$unset": {other: ""}})
+    if result.matched_count == 0:
+        return False
+    user_data[field] = value
+    user_data.pop(other, None)
+    return True
+
+
 async def delete_user(uid: int):
     await users_col.delete_one({"telegram_id": uid})
 
@@ -50,7 +85,7 @@ async def get_garmin_token(user_data: dict) -> str | None:
     """Plaintext Garmin token for this user, decrypting when stored encrypted.
 
     Dual-read during the C migration: encrypted field wins, plaintext is the
-    legacy fallback (upgraded to encrypted on the next save_user). Raises
+    legacy fallback (upgraded to encrypted on the next token write). Raises
     InvalidTag if the ciphertext was swapped between user documents — that is
     the AAD binding doing its job, not a case to paper over.
     """
